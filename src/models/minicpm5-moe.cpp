@@ -1,5 +1,7 @@
 #include "models.h"
 
+#include "llama-moe-cache.h"
+
 void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
     if (hparams.n_embd_head_k_full != hparams.n_embd_head_v_full) {
         throw std::runtime_error("MiniCPM5 MoE requires equal key and value head sizes");
@@ -154,6 +156,42 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
                 model.layers[il].ffn_norm, NULL,
                 LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
+
+#if defined(__linux__) || defined(__APPLE__)
+        const bool cache_prefetch = moe_cache && moe_cache->prefetch_enabled() && ubatch.n_tokens == 1;
+        if (cache_prefetch && il + 1 < n_layer && model.layers[il + 1].ffn_gate_inp) {
+            const auto & next = model.layers[il + 1];
+
+            ggml_tensor * logits = build_lora_mm(next.ffn_gate_inp, cur);
+            ggml_tensor * scores = nullptr;
+            switch (hparams.expert_gating_func) {
+                case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:
+                    {
+                        scores = ggml_soft_max(ctx0, logits);
+                    } break;
+                case LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID:
+                    {
+                        scores = ggml_sigmoid(ctx0, logits);
+                    } break;
+                case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT:
+                    {
+                        scores = logits;
+                    } break;
+                case LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS:
+                    {
+                        scores = ggml_sqrt(ctx0, ggml_softplus(ctx0, logits));
+                    } break;
+                default:
+                    break;
+            }
+            if (scores) {
+                if (next.ffn_exp_probs_b) {
+                    scores = ggml_add(ctx0, scores, next.ffn_exp_probs_b);
+                }
+                moe_cache->prefetch_scores(*this, scores, il + 1);
+            }
+        }
+#endif
 
         // MoE or dense FFN
         if ((uint32_t)il >= hparams.n_layer_dense_lead) {
