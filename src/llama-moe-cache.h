@@ -100,6 +100,14 @@ public:
     // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
     void flush_uploads(ggml_backend_t backend);
 
+#if defined(__linux__) || defined(__APPLE__)
+    // the prefetch of the experts predicted for layer il (LLAMA_MOE_CACHE_PREFETCH): the host lookup of il uploads
+    // them from host staging instead of the model files
+    // prefetch_scores registers the scores of layer il in the graph of the previous layer, after the scores of its router
+    bool prefetch_enabled() const;
+    void prefetch_scores(const llm_graph_context & g, ggml_tensor * scores, int32_t il) const;
+#endif
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
     // borrowing: each device caches its last layers in the part of its compute buffer that only the large ubatches use
