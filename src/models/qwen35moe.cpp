@@ -1,5 +1,6 @@
 #include "models.h"
 #include "llama-memory-recurrent.h"
+#include "llama-moe-cache.h"
 
 void llama_model_qwen35moe::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all, false);
@@ -226,6 +227,15 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
         // Post-attention norm
         ggml_tensor * attn_post_norm = build_norm(cur, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
         cb(attn_post_norm, "attn_post_norm", il);
+
+#if defined(__linux__) || defined(__APPLE__)
+        // the linear scores select the experts predicted for the next layer (LLAMA_MOE_CACHE_PREFETCH)
+        if (moe_cache && moe_cache->prefetch_enabled() && ubatch.n_tokens == 1 &&
+                il + 1 < n_layer && model.layers[il + 1].ffn_gate_inp) {
+            ggml_tensor * scores = build_lora_mm(model.layers[il + 1].ffn_gate_inp, attn_post_norm);
+            moe_cache->prefetch_scores(*this, scores, il + 1);
+        }
+#endif
 
         // MOE FFN layer
         cur = build_layer_ffn(attn_post_norm, il);
