@@ -1034,6 +1034,7 @@ struct moe_cache_prefetch {
         size_t             skew     = 0;
         size_t             n        = 0; // bytes of one expert
         uint32_t           busy_gen = 0;
+        int32_t            busy_dev = -1; // the device whose lookup uploads this entry
         uint64_t           seq      = 0;
     };
 
@@ -1187,7 +1188,8 @@ struct moe_cache_prefetch {
     };
 
     // the entry of expert e of w if its read is complete, for the host lookup of the layer
-    staged take(const ggml_tensor * w, int32_t expert, size_t expect, uint32_t gen) {
+    // the upload is on device dev, its entry is reclaimed once the next lookup of that device synchronizes the backend
+    staged take(const ggml_tensor * w, int32_t expert, size_t expect, int32_t dev, uint32_t gen) {
         std::lock_guard<std::mutex> lock(mutex);
         if (!ok) {
             return {};
@@ -1199,6 +1201,7 @@ struct moe_cache_prefetch {
         entry & en = entries[ei];
         if (en.state == STAGE_READY && en.n == expect) {
             en.state    = STAGE_UPLOADING;
+            en.busy_dev = dev;
             en.busy_gen = gen + 1;
             st.consumed++;
             st.bytes_consumed += en.n;
@@ -1219,18 +1222,20 @@ struct moe_cache_prefetch {
         return ei != size_t(-1) && entries[ei].state == STAGE_READY && entries[ei].n == expect;
     }
 
-    // an upload issued by the lookup of a layer is done once the copy of the next layer synchronizes the backend
-    void reclaim(uint32_t gen) {
+    // an upload issued by a lookup of device dev is done once the next lookup of that device synchronizes the backend
+    // the generations are per device: a lookup on another device does not cover an upload of this one
+    void reclaim(int32_t dev, uint32_t gen) {
         std::lock_guard<std::mutex> lock(mutex);
         if (!ok) {
             return;
         }
         for (entry & en : entries) {
-            if (en.state == STAGE_UPLOADING && en.busy_gen <= gen) {
+            if (en.state == STAGE_UPLOADING && en.busy_dev == dev && en.busy_gen <= gen) {
                 erase_key(en);
-                en.state  = STAGE_FREE;
-                en.w      = nullptr;
-                en.expert = -1;
+                en.state    = STAGE_FREE;
+                en.w        = nullptr;
+                en.expert   = -1;
+                en.busy_dev = -1;
             }
         }
     }
@@ -1480,6 +1485,14 @@ struct llama_moe_cache::impl {
         size_t bytes  = 0;
     };
 
+#if defined(__linux__) || defined(__APPLE__)
+    // the scores of the prediction of a layer, registered by the graph of the previous layer, drained by build_prefetch
+    struct pending_pred {
+        ggml_tensor  * scores = nullptr;
+        ggml_context * ctx0   = nullptr;
+    };
+#endif
+
     static constexpr int64_t max_batch = 32;
 
     // tokens per ubatch that look up and fill the cache within the graph (see build_lookup)
@@ -1556,11 +1569,8 @@ struct llama_moe_cache::impl {
 
 #if defined(__linux__) || defined(__APPLE__)
     std::unique_ptr<moe_cache_prefetch> prefetch; // LLAMA_MOE_CACHE_PREFETCH, host lookups only
-    uint32_t prefetch_gen = 0;
-    // the scores of the prediction registered by the graph of a layer, drained by build_experts right after its lookup
-    ggml_tensor   * pred_pending_scores = nullptr;
-    int32_t         pred_pending_il     = -1;
-    ggml_context  * pred_pending_ctx0   = nullptr;
+    std::vector<uint32_t> prefetch_gen;    // per device: the uploads that its last lookup synchronized
+    std::vector<pending_pred> pred_pending; // indexed by the target layer
 #endif
 
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
@@ -1638,6 +1648,10 @@ struct llama_moe_cache::impl {
         if (model.hparams.n_expert == 0 || n_expert_used == 0) {
             throw std::runtime_error("MoE cache requires a MoE model");
         }
+#if defined(__linux__) || defined(__APPLE__)
+        prefetch_gen.assign(devices.size(), 0);
+        pred_pending.resize(layers.size());
+#endif
 
         // the largest ubatch that no device offloads from the host experts
         borrow_n_tokens = (uint32_t) max_batch;
@@ -2691,9 +2705,9 @@ struct llama_moe_cache::impl {
             GGML_UNUSED(ubatch);
 #if defined(__linux__) || defined(__APPLE__)
             // a registration that no lookup drained does not survive into the execution
-            cache->pred_pending_scores = nullptr;
-            cache->pred_pending_il     = -1;
-            cache->pred_pending_ctx0   = nullptr;
+            for (pending_pred & p : cache->pred_pending) {
+                p = {};
+            }
 #endif
             if (in_graph) {
                 cache->upload(cache->groups[ig]);
@@ -2891,7 +2905,7 @@ struct llama_moe_cache::impl {
         int32_t il;
     };
 
-    // registers the scores of layer il from the graph of the previous layer
+    // registers the scores of layer il from the graph of the previous layer, per target layer
     // build_prefetch appends the host copy after the lookup of the layer, in the same host split
     void prefetch_scores(const llm_graph_context & g, ggml_tensor * scores, int32_t il) {
         if (!prefetch || il <= 0 || il >= (int32_t) layers.size() || layers[il].pred_scores == nullptr) {
@@ -2901,23 +2915,21 @@ struct llama_moe_cache::impl {
         if (ig < 0 || lookup_in_graph(g, ig)) {
             return; // in-graph lookups never call copy(): nothing would consume the staging
         }
-        // replaces a registration that no lookup drained
-        pred_pending_scores = scores;
-        pred_pending_il     = il;
-        pred_pending_ctx0   = g.ctx0;
+        // replaces a registration of the same target that no lookup drained
+        pred_pending[il] = { scores, g.ctx0 };
     }
 
-    // appends the host copy of the pending prediction and its enqueue right after the lookup of its layer
+    // appends the host copy of the pending prediction of layer il and its enqueue right after the lookup of the layer
     // both join the host split that the lookup starts: the prediction adds no backend transition
-    void build_prefetch(const llm_graph_context & g) {
-        ggml_tensor * scores = pred_pending_scores;
-        const int32_t il     = pred_pending_il;
-        ggml_context * ctx0  = pred_pending_ctx0;
-        pred_pending_scores  = nullptr;
-        pred_pending_il      = -1;
-        pred_pending_ctx0    = nullptr;
-        if (scores == nullptr || ctx0 != g.ctx0 || !prefetch ||
-                il <= 0 || il >= (int32_t) layers.size() || layers[il].pred_scores == nullptr) {
+    // a previous layer without a lookup of its own (e.g. a dense layer) builds its prediction earlier
+    void build_prefetch(const llm_graph_context & g, int32_t il) {
+        if (il <= 0 || il >= (int32_t) layers.size() || !prefetch || layers[il].pred_scores == nullptr) {
+            return;
+        }
+        ggml_tensor  * scores = pred_pending[il].scores;
+        ggml_context * ctx0   = pred_pending[il].ctx0;
+        pred_pending[il] = {};
+        if (scores == nullptr || ctx0 != g.ctx0) {
             return;
         }
         ggml_tensor * cpy = ggml_cpy(g.ctx0, scores, layers[il].pred_scores);
@@ -3028,8 +3040,8 @@ struct llama_moe_cache::impl {
 #if defined(__linux__) || defined(__APPLE__)
         // the uploads from the staging that this synchronize covers are done, their entries can be reused
         if (prefetch) {
-            ++prefetch_gen;
-            prefetch->reclaim(prefetch_gen);
+            ++prefetch_gen[g.id];
+            prefetch->reclaim(g.id, prefetch_gen[g.id]);
         }
 #endif
 
@@ -3075,7 +3087,7 @@ struct llama_moe_cache::impl {
             for (size_t i = 0; i < fills.size();) {
 #if defined(__linux__) || defined(__APPLE__)
                 if (prefetch && !no_consume) {
-                    const auto piece = prefetch->take(w, fills[i].expert, expert_size, prefetch_gen);
+                    const auto piece = prefetch->take(w, fills[i].expert, expert_size, g.id, prefetch_gen[g.id]);
                     if (piece.data != nullptr) {
                         ggml_backend_tensor_set_async(backend, bank, piece.data, fills[i].slot*expert_size, expert_size);
                         bytes += expert_size;
@@ -3683,7 +3695,7 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
     }
 #if defined(__linux__) || defined(__APPLE__)
     // right after the lookup of this layer and before its experts: the prediction copy joins the host split of the lookup
-    pimpl->build_prefetch(g);
+    pimpl->build_prefetch(g, lookup.il + 1);
 #endif
 
     ggml_tensor * experts = build(cur, selected_experts, lookup.slots, true, user_data);
@@ -3733,6 +3745,10 @@ bool llama_moe_cache::prefetch_enabled() const {
 
 void llama_moe_cache::prefetch_scores(const llm_graph_context & g, ggml_tensor * scores, int32_t il) const {
     pimpl->prefetch_scores(g, scores, il);
+}
+
+void llama_moe_cache::build_prefetch(const llm_graph_context & g, int32_t il) const {
+    pimpl->build_prefetch(g, il);
 }
 #endif
 

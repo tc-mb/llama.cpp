@@ -189,6 +189,10 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
                     scores = ggml_add(ctx0, scores, next.ffn_exp_probs_b);
                 }
                 moe_cache->prefetch_scores(*this, scores, il + 1);
+                if ((uint32_t)il < hparams.n_layer_dense_lead) {
+                    // a dense layer has no MoE lookup to drain the registration: build the prefetch right away
+                    moe_cache->build_prefetch(*this, il + 1);
+                }
             }
         }
 #endif

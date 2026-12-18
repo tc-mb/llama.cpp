@@ -104,8 +104,11 @@ public:
     // the prefetch of the experts predicted for layer il (LLAMA_MOE_CACHE_PREFETCH): the host lookup of il uploads
     // them from host staging instead of the model files
     // prefetch_scores registers the scores of layer il in the graph of the previous layer, after the scores of its router
+    // the registration of a MoE layer is built by build_experts right after the lookup of the same layer
+    // build_prefetch builds it directly for a previous layer that has no lookup (e.g. a dense layer)
     bool prefetch_enabled() const;
     void prefetch_scores(const llm_graph_context & g, ggml_tensor * scores, int32_t il) const;
+    void build_prefetch(const llm_graph_context & g, int32_t il) const;
 #endif
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
