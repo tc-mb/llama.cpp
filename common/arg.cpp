@@ -2888,6 +2888,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_FIT"));
     add_opt(common_arg(
+        {"--moe-slot-bank"}, "N",
+        "LES slot bank: number of resident routed expert slots (0 = map the experts with the file; "
+        "needs a model with a Les packed expert layout; cannot be combined with --moe-cache-mib)",
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("moe-slot-bank must be positive");
+            }
+            params.moe_slot_bank = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_SLOT_BANK"));
+    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",

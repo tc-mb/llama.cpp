@@ -227,6 +227,14 @@ bool ggml_backend_buft_is_host(ggml_backend_buffer_type_t buft) {
     return false;
 }
 
+bool ggml_backend_buft_is_host_addressable(ggml_backend_buffer_type_t buft) {
+    GGML_ASSERT(buft);
+    if (buft->iface.is_host_addressable) {
+        return buft->iface.is_host_addressable(buft);
+    }
+    return ggml_backend_buft_is_host(buft);
+}
+
 ggml_backend_dev_t ggml_backend_buft_get_device(ggml_backend_buffer_type_t buft) {
     GGML_ASSERT(buft);
     return buft->device;
@@ -323,6 +331,10 @@ size_t ggml_backend_buffer_get_alloc_size(ggml_backend_buffer_t buffer, const st
 
 bool ggml_backend_buffer_is_host(ggml_backend_buffer_t buffer) {
     return ggml_backend_buft_is_host(ggml_backend_buffer_get_type(buffer));
+}
+
+bool ggml_backend_buffer_is_host_addressable(ggml_backend_buffer_t buffer) {
+    return ggml_backend_buft_is_host_addressable(ggml_backend_buffer_get_type(buffer));
 }
 
 void ggml_backend_buffer_set_usage(ggml_backend_buffer_t buffer, enum ggml_backend_buffer_usage usage) {

@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-moe-experts.h"
 
 void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
     if (hparams.n_embd_head_k_full != hparams.n_embd_head_v_full) {
@@ -19,9 +20,74 @@ void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
     type = LLM_TYPE_UNKNOWN;
 }
 
-void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader &) {
+void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
     const int64_t n_expert_shared = hparams.n_expert_shared;
+
+    const int n_dense = (int) hparams.n_layer_dense_lead;
+    const int64_t prefill_cap = moe_slot_bank_size();
+
+    // LES slot bank: group the routed expert family tensors by (family, bytes_per_expert).
+    // Each group shares one physical base allocation and every layer gets a window view into
+    // it. Mixed quantization must be grouped: a window view addresses slots by its own expert
+    // stride, so layers with different bytes_per_expert cannot share a base.
+    const llm_tensor fam_ids[4] = {
+        LLM_TENSOR_FFN_GATE_UP_EXPS, LLM_TENSOR_FFN_GATE_EXPS,
+        LLM_TENSOR_FFN_UP_EXPS,      LLM_TENSOR_FFN_DOWN_EXPS,
+    };
+    std::map<size_t, std::vector<int>> groups[4];
+    if (moe_slot_bank_enabled()) {
+        for (int il = n_dense; il < n_layer; ++il) {
+            for (int fi = 0; fi < 4; ++fi) {
+                const auto * e = moe_experts_entry(tn(fam_ids[fi], "weight", il).str().c_str());
+                if (e) {
+                    groups[fi][e->bytes_per_expert].push_back(il);
+                }
+            }
+        }
+    }
+
+    auto create_routed_tensor = [&](const LLM_TN_IMPL & tensor_name,
+                                    const std::initializer_list<int64_t> & dims,
+                                    int flags) -> ggml_tensor * {
+        if (!moe_slot_bank_enabled()) {
+            // without a slot bank the routed expert tensors are ordinary weights (packed-only
+            // files are mapped in place by llama_model_base::create_tensor)
+            return create_tensor(tensor_name, dims, flags);
+        }
+
+        // the expert content is read from the LES expert region at run time, not loaded from
+        // the GGUF tensor of this name; create it as not required and synthesize it from the
+        // layout manifest when the packed file has no separate expert tensors
+        const bool required = !(flags & TENSOR_NOT_REQUIRED);
+        ggml_tensor * tensor = create_tensor_own_alloc(ml, tensor_name, dims, flags | TENSOR_NOT_REQUIRED);
+
+        const auto * entry = moe_experts_entry(tensor_name.str().c_str());
+
+        if (!tensor && entry) {
+            tensor = create_expert_tensor_from_manifest(ml, tensor_name, dims, entry->type);
+        }
+        if (!tensor) {
+            if (required) {
+                throw std::runtime_error(format(
+                    "routed tensor '%s' is in neither the GGUF nor the MoE experts",
+                    tensor_name.str().c_str()));
+            }
+            return tensor;
+        }
+        if (!entry) {
+            throw std::runtime_error(format(
+                "MoE experts is missing routed tensor '%s'", tensor_name.str().c_str()));
+        }
+        if (ggml_nbytes(tensor) != entry->bytes_per_expert * (size_t) n_expert) {
+            throw std::runtime_error(format(
+                "expert tensor '%s' byte size mismatch: tensor=%zu experts=%zu",
+                tensor_name.str().c_str(), ggml_nbytes(tensor),
+                entry->bytes_per_expert * (size_t) n_expert));
+        }
+        ml.virtualize_expert_tensor(tensor, n_expert, prefill_cap, entry->type, entry->bytes_per_expert);
+        return tensor;
+    };
 
     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
 
@@ -33,8 +99,6 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader &) {
     if (output == NULL) {
         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
     }
-
-    const int64_t n_ff_exp = hparams.n_ff_exp();
 
     for (int i = 0; i < n_layer; ++i) {
         auto & layer = layers[i];
@@ -54,17 +118,26 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader &) {
 
         if (static_cast<uint32_t>(i) >= hparams.n_layer_dense_lead) {
             // MoE layers
+            const int64_t n_ff_exp_layer = hparams.n_ff_exp(i);
+
             layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_expert}, 0);
             layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i), {n_expert}, 0);
 
             // grouped expert weights
-            layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
-            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
-            layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+            layer.ffn_down_exps = create_routed_tensor(
+                tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp_layer, n_embd, n_expert}, 0);
+            layer.ffn_gate_up_exps = create_routed_tensor(
+                tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i), {n_embd, n_ff_exp_layer * 2, n_expert}, TENSOR_NOT_REQUIRED);
+            if (!layer.ffn_gate_up_exps) {
+                layer.ffn_gate_exps = create_routed_tensor(
+                    tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff_exp_layer, n_expert}, 0);
+                layer.ffn_up_exps = create_routed_tensor(
+                    tn(LLM_TENSOR_FFN_UP_EXPS, "weight", i), {n_embd, n_ff_exp_layer, n_expert}, 0);
+            }
 
             // shared expert
             if (n_expert_shared > 0) {
-                const int64_t n_ff_shexp = n_ff_exp * n_expert_shared;
+                const int64_t n_ff_shexp = n_ff_exp_layer * n_expert_shared;
                 layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd, n_ff_shexp}, 0);
                 layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_shexp, n_embd}, 0);
                 layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, n_ff_shexp}, 0);
@@ -74,6 +147,58 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader &) {
             layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, 0);
             layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
             layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
+        }
+    }
+
+    if (!moe_slot_bank_enabled()) {
+        return;
+    }
+
+    // one physical base per (family, bytes_per_expert) group; every layer of the group gets a
+    // window view of `prefill_cap` slots at offset 0 (the shared prefill bank)
+    struct fam_t {
+        ggml_tensor * llama_layer::* pf;
+    };
+    const fam_t fams[4] = {
+        { &llama_layer::ffn_gate_up_exps },
+        { &llama_layer::ffn_gate_exps },
+        { &llama_layer::ffn_up_exps },
+        { &llama_layer::ffn_down_exps },
+    };
+
+    for (int fi = 0; fi < 4; ++fi) {
+        for (const auto & kv : groups[fi]) {
+            const std::vector<int> & members = kv.second;
+            if (members.empty()) {
+                continue;
+            }
+            ggml_tensor * base = layers[members.front()].*fams[fi].pf;
+            if (!base) {
+                continue;
+            }
+            const auto * e = moe_experts_entry(ggml_get_name(base));
+            if (!e || e->bytes_per_expert == 0 || e->bytes_per_expert != kv.first) {
+                throw std::runtime_error(format(
+                    "MoE group for '%s' has no usable experts entry", ggml_get_name(base)));
+            }
+
+            // only the base allocates memory; the other layers alias it
+            for (size_t j = 1; j < members.size(); ++j) {
+                ggml_tensor * t = layers[members[j]].*fams[fi].pf;
+                if (t) {
+                    ml.alias_expert_slot_tensor(t, base);
+                }
+            }
+            // turn every layer, the base included, into a view with a bounded ne[2]
+            for (size_t j = 0; j < members.size(); ++j) {
+                auto & L = layers[members[j]];
+                const std::string orig = ggml_get_name(j == 0 ? base : L.*fams[fi].pf);
+                if (j == 0) {
+                    ggml_set_name(base, (orig + ".base").c_str());
+                }
+                L.*fams[fi].pf = ml.window_expert_slot_tensor(
+                    orig.c_str(), base, 0, prefill_cap, e->bytes_per_expert);
+            }
         }
     }
 }
