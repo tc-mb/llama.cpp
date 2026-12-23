@@ -553,6 +553,10 @@ public:
     int32_t window_max_rows = 1;
     // prefetch staging slots per layer (K); every `.dec` tensor is c_layer + K slots wide
     int32_t prefetch_slots = 0;
+    // unified LRU: prefetch and the main path share the whole window (c + K); `=0`
+    // (LLAMA_MOE_PREFETCH_UNIFIED=0) partitions it instead: the main path uses [0, c) and
+    // prefetch uses the tail K slots (A/B switch only)
+    bool prefetch_unified = true;
     // per model-layer window width c_layer + K
     std::vector<int32_t> layer_width;
     bool was_window = false;
@@ -800,6 +804,15 @@ public:
         decode_window = want;
         prefetch_slots = model.moe_prefetch_slots();
         {
+            // Default unified LRU: prefetch and the cache share the whole window (c + K).
+            // LLAMA_MOE_PREFETCH_UNIFIED=0 falls back to the partitioned layout (A/B only).
+            const char * u = std::getenv("LLAMA_MOE_PREFETCH_UNIFIED");
+            prefetch_unified = !(u && *u && *u == '0');
+            moe_log("decode-cache: %s (window %d slots/layer, K=%d)",
+                    prefetch_unified ? "prefetch and cache share one LRU window" : "prefetch/cache partitioned",
+                    (int) (decode_window + prefetch_slots), (int) prefetch_slots);
+        }
+        {
             const std::vector<int32_t> per_layer_c = model.moe_layer_windows();
             layer_width.assign(layers.size(), 0);
             std::string dist;
@@ -838,8 +851,11 @@ public:
                 if (!layers[il].enabled || layer_width[il] <= 0) {
                     continue;
                 }
-                if (cache_min == 0 || layer_width[il] < cache_min) {
-                    cache_min = layer_width[il];
+                // partitioned mode keeps the tail K slots away from the main path; the
+                // worst-case union must fit in the part the main path can allocate
+                const int32_t usable = layer_width[il] - (prefetch_unified ? 0 : prefetch_slots);
+                if (usable > 0 && (cache_min == 0 || usable < cache_min)) {
+                    cache_min = usable;
                 }
             }
             if (cache_min <= 0) {
@@ -946,9 +962,11 @@ public:
                     break;
                 }
             }
-            moe_log("decode-cache: on cache=%d + prefetch=%d slots/layer x %d layers = %zu slots (%.0f MiB, "
+            moe_log("decode-cache: on cache=%d + prefetch=%d slots/layer (%s) x %d layers = %zu slots (%.0f MiB, "
                     "separate from the %d-slot prefill bank)",
-                    (int) decode_window, (int) prefetch_slots, (int) n_moe_layers, total,
+                    (int) decode_window, (int) prefetch_slots,
+                    prefetch_unified ? "unified LRU" : "partitioned",
+                    (int) n_moe_layers, total,
                     (double) total * (double) bytes_per_layer / 1024.0 / 1024.0, (int) n_slots);
         }
     }
@@ -971,8 +989,11 @@ public:
         const int32_t w_il = st.window_width > 0 ? st.window_width : (decode_window + prefetch_slots);
         const int32_t lo = st.window_start;
         const int32_t hi = st.window_start + w_il;
+        // partitioned mode: prefetch only uses the tail K staging slots so it never evicts
+        // an entry of the cache region [lo, lo + c_il); unified mode: the whole window
+        const int32_t from = prefetch_unified ? lo : lo + std::max<int32_t>(1, w_il - prefetch_slots);
         int32_t slot = -1;
-        for (int32_t cand = lo; cand < hi; ++cand) {
+        for (int32_t cand = from; cand < hi; ++cand) {
             if (st.slot_to_expert[(size_t) cand] == kSlotFree) {
                 slot = cand;
                 break;
@@ -980,7 +1001,7 @@ public:
         }
         if (slot < 0) {
             uint64_t oldest = UINT64_MAX;
-            for (int32_t cand = lo; cand < hi; ++cand) {
+            for (int32_t cand = from; cand < hi; ++cand) {
                 const int32_t resident = st.slot_to_expert[(size_t) cand];
                 if (resident == kSlotPending) {
                     continue;
@@ -1615,10 +1636,11 @@ void llama_moe_slot_runtime::process(
     int32_t alloc_hi = p.n_slots;
     if (window_mode) {
         // allocate only inside this layer's own window: per-layer LRU does not interfere
-        // across layers and entries survive across steps
+        // across layers and entries survive across steps. Unified LRU: the main path may use
+        // the whole window (c + K); partitioned mode: the tail K slots belong to prefetch.
         alloc_lo = state.window_start;
         const int32_t w_il = state.window_width > 0 ? state.window_width : (p.decode_window + p.prefetch_slots);
-        alloc_hi = state.window_start + w_il;
+        alloc_hi = state.window_start + w_il - (p.prefetch_unified ? 0 : p.prefetch_slots);
     }
     const auto bank_full = [&]() {
         return std::runtime_error(format(
