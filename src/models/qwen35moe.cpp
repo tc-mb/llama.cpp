@@ -386,6 +386,11 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    // Lookahead prediction gate: rows == 1 is the decode prefetch depth (top-K per token);
+    // rows > 1 is the width of the prefill cross-layer prediction graph (0 = do not build,
+    // e.g. no decode window / K=0 / pf_k >= 2 / LLAMA_MOE_PREFETCH_PREDICT=0).
+    const int prediction_gate = moe_slots != nullptr ? moe_slots->routing_prediction_width(ubatch.n_tokens) : 0;
+
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
     for (int il = 0; il < n_layer; ++il) {
         res->t_layer_inp[il] = inpL;
@@ -426,15 +431,15 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
         ggml_tensor * attn_post_norm = build_norm(cur, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
         cb(attn_post_norm, "attn_post_norm", il);
 
-        // LES lookahead: predict the next MoE layer's top-K experts from this layer's
-        // post-attention normed hidden state. Decode-sized batches only, and only feeds the
-        // prefetch worker of the next layer; the real routing below is unchanged.
+        // LES lookahead: predict the next MoE layer's experts from this layer's post-attention
+        // normed hidden state. Decode-sized batches feed the decode prefetch worker; larger
+        // batches feed the prefill cross-layer prefetch for the next layer. The real routing
+        // below is unchanged.
         ggml_tensor * lookahead_next = nullptr;
-        if (moe_slots != nullptr && moe_slots->lookahead_prefetch_enabled() && ubatch.n_tokens == 1 &&
-                il + 1 < n_layer && moe_slots->uses_layer(il + 1)) {
+        if (prediction_gate > 0 && il + 1 < n_layer && moe_slots->uses_layer(il + 1)) {
             ggml_tensor * logits = build_lora_mm(model.layers[il + 1].ffn_gate_inp, attn_post_norm);
             cb(logits, "prefetch_router_logits", il);
-            lookahead_next = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, logits, moe_slots->lookahead_prefetch_depth()));
+            lookahead_next = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, logits, prediction_gate));
             cb(lookahead_next, "prefetch_topk", il);
             ggml_build_forward_expand(gf, lookahead_next);
         }

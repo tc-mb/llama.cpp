@@ -3474,6 +3474,7 @@ llama_model_params llama_model_default_params() {
         /*.kv_overrides                =*/ nullptr,
         /*.moe_slot_bank               =*/ 0,
         /*.moe_decode_window           =*/ 0,
+        /*.moe_prefill_resident       =*/ 0,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,
@@ -4065,6 +4066,21 @@ int32_t llama_model::moe_decode_window() const {
         want = lo;
     }
     return std::min(want, 1024);
+}
+
+int32_t llama_model::moe_prefill_resident() const {
+    if (!pimpl->moe_experts) {
+        return 0;
+    }
+    const char * s = std::getenv("LLAMA_MOE_PREFILL_RESIDENT");
+    const int32_t want = (s && *s) ? std::atoi(s) : params.moe_prefill_resident;
+    if (want <= 0) {
+        return 0;
+    }
+    // the writeback can only land inside the layer's decode window, so cap it at the
+    // window width (per-layer overrides come from moe_layer_windows() and are tighter still)
+    const int32_t w = moe_decode_window();
+    return w > 0 ? std::min(want, w) : 0;
 }
 
 std::vector<int32_t> llama_model::moe_layer_windows() const {

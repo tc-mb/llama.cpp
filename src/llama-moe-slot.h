@@ -45,6 +45,11 @@ public:
     bool lookahead_prefetch_enabled() const;
     // 0 = off; 1..16 = predicted experts per layer (same value as the `.dec` width K).
     int lookahead_prefetch_depth() const;
+    // Prediction graph width for a ubatch of `rows` tokens: 0 = do not build the prediction
+    // subgraph. rows == 1 returns the lookahead depth (decode); rows > 1 returns
+    // n_expert_used when the prefill cross-layer prefetch is active (shared prefill bank
+    // and a decode window).
+    int routing_prediction_width(int64_t rows) const;
     // The model graph hands the next layer's predicted expert ids here right before the
     // current layer's build_moe_ffn. build_slot_ids_tensor consumes it (map_custom2).
     void set_lookahead_pred(ggml_tensor * pred_ids);

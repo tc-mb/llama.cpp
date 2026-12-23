@@ -632,6 +632,7 @@ struct common_params {
 
     int32_t moe_slot_bank      = 0;     // LES slot bank: resident routed expert slots (0 = map the experts with the file)
     int32_t moe_decode_window  = 0;     // LES decode window: resident expert slots per layer, reused across steps (0 = off)
+    int32_t moe_prefill_resident = 0;   // LES prefill writeback: experts per layer copied from prefill into the decode window (0 = off)
 
     std::string kv_offload_dir; // directory for the mapped K/V file of the sparse attention layers, empty = off
 

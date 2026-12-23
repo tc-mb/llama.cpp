@@ -2910,6 +2910,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_DECODE_WINDOW"));
     add_opt(common_arg(
+        {"--moe-prefill-resident"}, "N",
+        "copy up to N experts per layer from a prefill into that layer's resident window, "
+        "so the next step does not read them again (needs --moe-decode-window; 0 = off)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("moe-prefill-resident must be >= 0");
+            }
+            params.moe_prefill_resident = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_PREFILL_RESIDENT"));
+    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",

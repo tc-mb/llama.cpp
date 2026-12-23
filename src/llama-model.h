@@ -1086,6 +1086,9 @@ struct llama_model {
     // LES decode window: slots per layer that survive across steps (0 = off).
     // Single source of truth for both the model tensor layout and the slot runtime.
     int32_t moe_decode_window() const;
+    // LES prefill-resident writeback: experts per layer copied from the prefill slots
+    // into the layer's decode window after each prefill layer (0 = off).
+    int32_t moe_prefill_resident() const;
     // Per-layer cache widths, indexed by routed-layer ordinal (dense layers skipped).
     // Uniform moe_decode_window() unless LLAMA_MOE_LAYER_WINDOWS overrides some layers.
     std::vector<int32_t> moe_layer_windows() const;
