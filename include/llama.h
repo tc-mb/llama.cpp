@@ -375,6 +375,12 @@ extern "C" {
         // may be overridden by LLAMA_MOE_DECODE_WINDOW.
         int32_t moe_decode_window;
 
+        // LES prefill-resident writeback: after a prefill layer, copy up to N experts per
+        // layer from the prefill slots into that layer's decode window, so the next step
+        // hits them without reading the file again. Zero = off; needs moe_decode_window.
+        // May be overridden by LLAMA_MOE_PREFILL_RESIDENT.
+        int32_t moe_prefill_resident;
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool check_tensors;   // validate model tensor data
