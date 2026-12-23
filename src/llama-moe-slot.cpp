@@ -244,7 +244,8 @@ struct lookahead_expert_prefetch {
     static constexpr int32_t kMaxDepth = 16;
 
     // returns true when the expert was read and published into the target layer's window
-    using read_expert_fn = std::function<bool(int, int)>;
+    // (layer, expert, keep: the full prediction set of the target layer, protected from eviction)
+    using read_expert_fn = std::function<bool(int, int, const std::vector<int32_t> &)>;
 
     bool enabled = false;
     int32_t depth = 0;   // predicted ids carried by the graph / reserved slots K
@@ -267,6 +268,9 @@ struct lookahead_expert_prefetch {
     int32_t job_layer = -1;
     int32_t job_n = 0;
     int32_t job_expert[kMaxDepth] = {};
+    // the full prediction set of the target layer (including already resident experts); the
+    // prefetch worker protects these from eviction when it claims a slot in the window
+    std::vector<int32_t> job_keep;
     int32_t arm_layer = -1;
     int32_t arm_n = 0;
 
@@ -276,6 +280,8 @@ struct lookahead_expert_prefetch {
     std::atomic<uint64_t> n_pred_published{0}; // prefetched experts published into a window
     std::atomic<uint64_t> n_pred_cached{0};    // predictions skipped (already in the window)
     std::atomic<uint64_t> n_predict_only{0};   // arm calls with read_n == 0
+    std::atomic<uint64_t> n_evict_saved{0};    // main-path evictions that avoided a keep[] expert
+    std::atomic<uint64_t> n_evict_forced{0};   // main-path evictions forced to drop a keep[] expert
 
     void init(int32_t experts, int32_t last_moe, int32_t want_depth, read_expert_fn fn) {
         n_expert = experts;
@@ -316,19 +322,26 @@ struct lookahead_expert_prefetch {
     }
 
     void report() const {
-        if (n_armed.load(std::memory_order_relaxed) == 0) {
+        const uint64_t n_ev_saved  = n_evict_saved.load(std::memory_order_relaxed);
+        const uint64_t n_ev_forced = n_evict_forced.load(std::memory_order_relaxed);
+        const uint64_t n_pred_only = n_predict_only.load(std::memory_order_relaxed);
+        if (n_armed.load(std::memory_order_relaxed) == 0 && n_pred_only == 0 &&
+            n_ev_saved == 0 && n_ev_forced == 0) {
             return;
         }
-        moe_log("lookahead-prefetch: armed=%llu skipped=%llu read=%llu published=%llu cached=%llu predict_only=%llu",
+        moe_log("lookahead-prefetch: armed=%llu skipped=%llu read=%llu published=%llu cached=%llu predict_only=%llu evict_saved=%llu evict_forced=%llu",
                 (unsigned long long) n_armed.load(std::memory_order_relaxed),
                 (unsigned long long) n_arm_skipped.load(std::memory_order_relaxed),
                 (unsigned long long) n_pred_read.load(std::memory_order_relaxed),
                 (unsigned long long) n_pred_published.load(std::memory_order_relaxed),
                 (unsigned long long) n_pred_cached.load(std::memory_order_relaxed),
-                (unsigned long long) n_predict_only.load(std::memory_order_relaxed));
+                (unsigned long long) n_predict_only.load(std::memory_order_relaxed),
+                (unsigned long long) n_evict_saved.load(std::memory_order_relaxed),
+                (unsigned long long) n_evict_forced.load(std::memory_order_relaxed));
     }
 
-    void arm(int32_t layer_next, const std::vector<int32_t> & candidates) {
+    void arm(int32_t layer_next, const std::vector<int32_t> & candidates,
+             const std::vector<int32_t> & keep) {
         if (!enabled || layer_next < 0 || layer_next > last_moe_layer || candidates.empty()) {
             return;
         }
@@ -360,6 +373,7 @@ struct lookahead_expert_prefetch {
         for (int k = job_n; k < kMaxDepth; ++k) {
             job_expert[k] = -1;
         }
+        job_keep = keep;
         job_pending = true;
         n_armed.fetch_add(1, std::memory_order_relaxed);
         cv_go.notify_one();
@@ -370,6 +384,7 @@ struct lookahead_expert_prefetch {
             int32_t layer = -1;
             int32_t n = 0;
             int32_t ex[kMaxDepth];
+            std::vector<int32_t> keep;
             {
                 std::unique_lock<std::mutex> lk(mtx);
                 cv_go.wait(lk, [this]() { return quit || job_pending; });
@@ -381,6 +396,7 @@ struct lookahead_expert_prefetch {
                 layer = job_layer;
                 n = job_n;
                 memcpy(ex, job_expert, sizeof(ex));
+                keep = job_keep;
             }
             const int n_th = std::max(1, std::min(les_io_threads(), n));
             auto read_at = [&](int k) {
@@ -388,7 +404,7 @@ struct lookahead_expert_prefetch {
                     return;
                 }
                 try {
-                    if (read_fn(layer, ex[k])) {
+                    if (read_fn(layer, ex[k], keep)) {
                         n_pred_read.fetch_add(1, std::memory_order_relaxed);
                         n_pred_published.fetch_add(1, std::memory_order_relaxed);
                     }
@@ -651,7 +667,9 @@ public:
         // with; with the window off there is nowhere to stage a prefetch.
         if (decode_window > 0 && prefetch_slots > 0) {
             lookahead.init(n_expert, last_moe_layer, prefetch_slots,
-                    [this](int layer, int expert) { return install_prefetch_into_window(layer, expert); });
+                    [this](int layer, int expert, const std::vector<int32_t> & keep) {
+                        return install_prefetch_into_window(layer, expert, keep);
+                    });
         } else {
             moe_log("lookahead-prefetch: off (%s)", decode_window <= 0
                     ? "decode window disabled"
@@ -938,8 +956,12 @@ public:
     // Claim a slot in the target layer's decode window for an asynchronous prefetch.
     // The caller must hold st.mutex. The slot is marked kSlotPending until the read finishes;
     // main-path allocation/eviction skips pending slots so an in-flight write is never
-    // overwritten. Returns -1 when the expert is already in the window or there is no room.
-    int32_t claim_slot_in_window(layer_state & st, int32_t expert) {
+    // overwritten. A speculative read may only evict an unprotected resident: an entry in
+    // `keep` (the target layer's prediction set, which the main path is about to need) is
+    // skipped. Returns -1 when the expert is already in the window, there is no room, or
+    // every evictable slot is protected.
+    int32_t claim_slot_in_window(layer_state & st, int32_t expert,
+                                 const std::vector<int32_t> & keep) {
         if (decode_window <= 0 || expert < 0 || expert >= n_expert) {
             return -1;
         }
@@ -962,6 +984,10 @@ public:
                 const int32_t resident = st.slot_to_expert[(size_t) cand];
                 if (resident == kSlotPending) {
                     continue;
+                }
+                if (resident >= 0 &&
+                    std::find(keep.begin(), keep.end(), resident) != keep.end()) {
+                    continue; // predicted for this layer: protect from speculative eviction
                 }
                 if (st.slot_age[(size_t) cand] < oldest) {
                     oldest = st.slot_age[(size_t) cand];
@@ -994,10 +1020,11 @@ public:
         return true;
     }
 
-    // Run one prefetch job item: claim a slot in the target layer's window, read into the
-    // `.dec` tensor outside the layer lock, then publish. On a failed read the claimed slot
-    // is released (never left kSlotPending forever) before the error propagates.
-    bool install_prefetch_into_window(int layer, int32_t expert) {
+    // Run one prefetch job item: claim a slot in the target layer's window (protecting the
+    // target's prediction set `keep`), read into the `.dec` tensor outside the layer lock,
+    // then publish. On a failed read the claimed slot is released (never left kSlotPending
+    // forever) before the error propagates.
+    bool install_prefetch_into_window(int layer, int32_t expert, const std::vector<int32_t> & keep) {
         if (layer < 0 || layer >= (int) layers.size() || decode_window <= 0 || prefetch_slots <= 0) {
             return false;
         }
@@ -1008,7 +1035,7 @@ public:
         int32_t slot = -1;
         {
             std::lock_guard<std::mutex> lock(st.mutex);
-            slot = claim_slot_in_window(st, expert);
+            slot = claim_slot_in_window(st, expert, keep);
         }
         if (slot < 0) {
             return false;
@@ -1053,7 +1080,9 @@ public:
         }
         lookahead.n_pred_cached.fetch_add(pred.size() - need_read.size(), std::memory_order_relaxed);
         if (!need_read.empty()) {
-            lookahead.arm(target, need_read);
+            // Cached predictions need no read, but the worker still needs the full set for
+            // eviction protection when it claims a slot in the target window.
+            lookahead.arm(target, need_read, pred);
         }
     }
 
@@ -1600,6 +1629,30 @@ void llama_moe_slot_runtime::process(
         throw bank_full();
     }
 
+    // Cache + prediction (zero I/O): the previous layer's prediction for this layer includes
+    // experts this layer has not been asked for yet but is likely to need on the next step
+    // (or later in this batch). Eviction must avoid them, otherwise the entry that was just
+    // predicted to be useful happens to be the oldest and gets swapped out.
+    std::vector<uint8_t> keep;
+    if (window_mode && p.lookahead.enabled) {
+        std::vector<int32_t> pred;
+        {
+            std::lock_guard<std::mutex> lk(p.pred_mtx);
+            auto & slot = p.predicted[(size_t) layer];
+            if (!slot.empty()) {
+                pred.swap(slot);
+            }
+        }
+        if (!pred.empty()) {
+            keep.assign((size_t) p.n_expert, 0);
+            for (int32_t e : pred) {
+                if (e >= 0 && e < p.n_expert) {
+                    keep[(size_t) e] = 1;
+                }
+            }
+        }
+    }
+
     std::vector<impl::pending_install> pending;
     pending.reserve((size_t) std::min((int32_t) p.n_slots, p.n_expert));
     for (size_t pos = 0; pos < count; ++pos) {
@@ -1617,17 +1670,36 @@ void llama_moe_slot_runtime::process(
         }
         if (slot < 0) {
             // LRU eviction among entries not requested in this call; slots claimed by an
-            // asynchronous prefetch (kSlotPending) are never touched
-            uint64_t oldest = UINT64_MAX;
-            for (int32_t candidate = alloc_lo; candidate < alloc_hi; ++candidate) {
-                const int32_t resident = state.slot_to_expert[(size_t) candidate];
-                if (resident == kSlotPending) {
-                    continue;
+            // asynchronous prefetch (kSlotPending) are never touched.
+            //
+            // Two passes: pass 0 only considers residents the prediction set does not
+            // protect (keep[]==0); pass 1 relaxes the protection if no unprotected
+            // candidate exists. The predicted entries therefore survive one more step
+            // at zero I/O cost.
+            for (int pass = 0; pass < 2 && slot < 0; ++pass) {
+                uint64_t oldest = UINT64_MAX;
+                for (int32_t candidate = alloc_lo; candidate < alloc_hi; ++candidate) {
+                    const int32_t resident = state.slot_to_expert[(size_t) candidate];
+                    if (resident == kSlotPending) {
+                        continue;
+                    }
+                    if (pass == 0 && resident >= 0 && !keep.empty() && keep[(size_t) resident]) {
+                        continue; // predicted to be needed: do not evict yet
+                    }
+                    if (resident >= 0 && request_index[(size_t) resident] < 0 &&
+                        state.slot_age[(size_t) candidate] < oldest) {
+                        oldest = state.slot_age[(size_t) candidate];
+                        slot = candidate;
+                    }
                 }
-                if (resident >= 0 && request_index[(size_t) resident] < 0 &&
-                    state.slot_age[(size_t) candidate] < oldest) {
-                    oldest = state.slot_age[(size_t) candidate];
-                    slot = candidate;
+                if (pass == 0 && !keep.empty()) {
+                    if (slot >= 0) {
+                        p.lookahead.n_evict_saved.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        // every evictable resident was in the prediction set: the
+                        // protection really constrained the choice
+                        p.lookahead.n_evict_forced.fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
             }
         }
