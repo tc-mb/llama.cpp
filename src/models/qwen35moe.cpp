@@ -1,6 +1,7 @@
 #include "models.h"
 #include "llama-memory-recurrent.h"
 #include "llama-moe-experts.h"
+#include "llama-moe-slot.h"
 
 void llama_model_qwen35moe::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all, false);
@@ -424,6 +425,22 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
         // Post-attention norm
         ggml_tensor * attn_post_norm = build_norm(cur, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
         cb(attn_post_norm, "attn_post_norm", il);
+
+        // LES lookahead: predict the next MoE layer's top-K experts from this layer's
+        // post-attention normed hidden state. Decode-sized batches only, and only feeds the
+        // prefetch worker of the next layer; the real routing below is unchanged.
+        ggml_tensor * lookahead_next = nullptr;
+        if (moe_slots != nullptr && moe_slots->lookahead_prefetch_enabled() && ubatch.n_tokens == 1 &&
+                il + 1 < n_layer && moe_slots->uses_layer(il + 1)) {
+            ggml_tensor * logits = build_lora_mm(model.layers[il + 1].ffn_gate_inp, attn_post_norm);
+            cb(logits, "prefetch_router_logits", il);
+            lookahead_next = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, logits, moe_slots->lookahead_prefetch_depth()));
+            cb(lookahead_next, "prefetch_topk", il);
+            ggml_build_forward_expand(gf, lookahead_next);
+        }
+        if (moe_slots) {
+            moe_slots->set_lookahead_pred(lookahead_next);
+        }
 
         // MOE FFN layer
         cur = build_layer_ffn(attn_post_norm, il);

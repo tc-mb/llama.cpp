@@ -1,5 +1,6 @@
 #include "models.h"
 #include "llama-moe-experts.h"
+#include "llama-moe-slot.h"
 
 void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
     if (hparams.n_embd_head_k_full != hparams.n_embd_head_v_full) {
@@ -284,6 +285,33 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
 
     const float kq_scale = 1.0f/sqrtf(float(n_embd_head));
 
+    // LES lookahead: predict block `target`'s experts from the normed hidden state of block
+    // target-1. Mirrors build_moe_ffn's ranking (gating transform + selection bias) so the
+    // prefetcher sees the same top-K the real router would pick. Decode-sized batches only;
+    // the real routing is unchanged.
+    const bool lookahead = moe_slots != nullptr && moe_slots->lookahead_prefetch_enabled() &&
+                           ubatch.n_tokens == 1;
+    auto build_prediction = [&](ggml_tensor * x, int target) -> ggml_tensor * {
+        const auto & tgt = model.layers[target];
+        ggml_tensor * logits = build_lora_mm(tgt.ffn_gate_inp, x);
+        ggml_tensor * scores = nullptr;
+        switch ((llama_expert_gating_func_type) hparams.expert_gating_func) {
+            case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:
+                scores = ggml_soft_max(ctx0, logits);
+                break;
+            case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT:
+                scores = logits;
+                break;
+            default:
+                scores = ggml_sigmoid(ctx0, logits);
+                break;
+        }
+        if (tgt.ffn_exp_probs_b) {
+            scores = ggml_add(ctx0, scores, tgt.ffn_exp_probs_b);
+        }
+        return ggml_cont(ctx0, ggml_argsort_top_k(ctx0, scores, moe_slots->lookahead_prefetch_depth()));
+    };
+
     for (int il = 0; il < n_layer; ++il) {
         res->t_layer_inp[il] = inpL;
 
@@ -341,6 +369,24 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
                 model.layers[il].ffn_norm, NULL,
                 LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
+
+        // LES lookahead: prediction of the next block's experts. A dense block has no
+        // per-layer slot CPU op to carry it, so the next (MoE) block's prediction gets an
+        // op of its own; a MoE block carries it on its own slot-mapping CPU op.
+        if (lookahead && il + 1 < n_layer && moe_slots->uses_layer(il + 1)) {
+            ggml_tensor * pred = build_prediction(cur, il + 1);
+            ggml_build_forward_expand(gf, pred);
+            if ((uint32_t) il < hparams.n_layer_dense_lead) {
+                ggml_tensor * hand_off = moe_slots->build_lookahead_only(ctx0, pred, il + 1);
+                if (hand_off) {
+                    ggml_build_forward_expand(gf, hand_off);
+                }
+            } else {
+                moe_slots->set_lookahead_pred(pred);
+            }
+        } else if (moe_slots && (uint32_t) il >= hparams.n_layer_dense_lead) {
+            moe_slots->set_lookahead_pred(nullptr);
+        }
 
         // MoE or dense FFN
         if ((uint32_t)il >= hparams.n_layer_dense_lead) {
