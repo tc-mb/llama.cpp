@@ -10,6 +10,7 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-slot.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -180,6 +181,7 @@ llama_context::llama_context(
     model(model),
     cvec(std::make_unique<llama_adapter_cvec>()),
     loras(std::make_unique<llama_adapter_loras>()),
+    moe_slots(model.moe_slot_bank_enabled() ? std::make_unique<llama_moe_slot_runtime>(model) : nullptr),
     // MTP uses the embd input for the hidden state
     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd(),
                 llm_arch_supports_mixed_batch(model.arch) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT)) {
@@ -378,6 +380,33 @@ llama_context::llama_context(
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+
+    // A prefill ubatch picks up to n_expert_used experts per token, so one layer may need
+    // n_ubatch * n_expert_used distinct experts at once. When the LES slot bank holds fewer
+    // slots than experts they may not fit, and the slot runtime would throw in the middle of
+    // the graph. Cap n_ubatch at bank / n_expert_used. A bank that holds every expert needs
+    // no cap.
+    if (model.moe_slot_bank_enabled()) {
+        const uint32_t bank   = (uint32_t) model.moe_slot_bank_size();
+        const uint32_t n_exp  = model.hparams.n_expert;
+        const uint32_t n_used = std::max<uint32_t>(1, model.hparams.n_expert_used());
+        if (bank < n_exp) {
+            uint32_t ub_max = std::max<uint32_t>(1, bank / n_used);
+            // LLAMA_MOE_UB_MAX overrides the worst-case cap (only raise it together with a
+            // bank that can hold the whole batch, otherwise the graph still throws)
+            if (const char * ub_env = std::getenv("LLAMA_MOE_UB_MAX")) {
+                const int v = std::atoi(ub_env);
+                if (v > 0 && (uint32_t) v > ub_max) {
+                    ub_max = (uint32_t) v;
+                }
+            }
+            if (cparams.n_ubatch > ub_max) {
+                LLAMA_LOG_WARN("%s: n_ubatch %u -> %u (MoE slot bank %u < %u experts, top-%u)\n",
+                        __func__, cparams.n_ubatch, ub_max, bank, n_exp, n_used);
+                cparams.n_ubatch = ub_max;
+            }
+        }
+    }
 
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
@@ -670,6 +699,9 @@ llama_context::llama_context(
         }
 
         if (cparams.moe_cache_size > 0) {
+            if (model.moe_slot_bank_enabled()) {
+                throw std::runtime_error("--moe-cache-mib cannot be combined with --moe-slot-bank (the official MoE cache and the LES slot runtime are mutually exclusive)");
+            }
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         } else if (llama_moe_cache::required(model)) {
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
@@ -706,6 +738,9 @@ llama_context::~llama_context() {
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
+
+    // stop the slot runtime threads and close the experts file before the backend buffers are released
+    moe_slots.reset();
 
     // the children allocate their graphs in the compute buffers of this context, they must be freed first
     GGML_ASSERT(ctx_children.empty());
@@ -3491,6 +3526,7 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
+        /*.moe_slots   =*/ moe_slots.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
