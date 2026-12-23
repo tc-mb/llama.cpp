@@ -63,6 +63,9 @@ int les_io_threads() {
 
 // slot_to_expert sentinel: free slot, may be allocated
 constexpr int32_t kSlotFree = -1;
+// slot claimed by an asynchronous prefetch (reserved for block 5; main allocation/eviction
+// skips it so a worker's in-flight write is never overwritten)
+constexpr int32_t kSlotPending = -2;
 
 // One I/O wave per layer. A layer's unique expert set never exceeds n_slots; when the bank is
 // larger than 256 the wave loop splits the read into chunks with one join per boundary.
@@ -271,6 +274,8 @@ public:
     struct layer_state {
         bool enabled = false;
         bool pack_ok = false;
+        int32_t window_start = 0; // start slot of this layer's decode window (always 0: each layer has its own `.dec` view)
+        int32_t window_width = 0; // total width in slots = c_layer + prefetch staging K
         size_t pack_base = 0;
         size_t pack_bytes = 0;
         size_t pack_stride = 0;
@@ -278,6 +283,14 @@ public:
         std::vector<binding> bindings;
         // bindings sorted by file offset (the order the families are packed in)
         std::vector<size_t> pack_order;
+        // decode-phase bindings (the `.dec` views sized c_layer + K)
+        bool dec_pack_ok = false;
+        size_t dec_pack_base = 0;
+        size_t dec_pack_stride = 0;
+        size_t dec_pack_bytes = 0;
+        std::string dec_pack_path;
+        std::vector<binding> dec_bindings;
+        std::vector<size_t> dec_pack_order;
         std::vector<int32_t> slot_to_expert;
         std::vector<int32_t> expert_to_slot;
         std::vector<uint64_t> slot_age;
@@ -308,6 +321,16 @@ public:
 
     // page cache policy: last requested F_NOCACHE state (see nocache_mode)
     std::atomic<bool> want_nocache{false};
+
+    // per-layer decode window (0 = disabled: shared bank with clear-per-layer)
+    int32_t decode_window = 0;
+    // largest ubatch width served by the window (used by both window_mode and moe_decode_phase)
+    int32_t window_max_rows = 1;
+    // prefetch staging slots per layer (K); every `.dec` tensor is c_layer + K slots wide
+    int32_t prefetch_slots = 0;
+    // per model-layer window width c_layer + K
+    std::vector<int32_t> layer_width;
+    bool was_window = false;
 
     uint64_t n_prefill_ubatch = 0;
     uint64_t n_decode_step = 0;
@@ -403,6 +426,7 @@ public:
 #else
         moe_log("experts page cache policy: page cache (F_NOCACHE is not available on this platform)");
 #endif
+        resolve_decode_window();
     }
 
     ~impl() {
@@ -419,7 +443,8 @@ public:
         }
     }
 
-    void bind(layer_state & state, int32_t expect_slots, ggml_tensor * tensor) {
+    void bind(layer_state & state, int32_t expect_slots, ggml_tensor * tensor,
+              std::vector<binding> * out = nullptr) {
         if (!tensor) {
             return;
         }
@@ -435,12 +460,17 @@ public:
                 ggml_get_name(tensor), (long long) tensor->ne[2], (int) slots,
                 ggml_nbytes(tensor), entry->bytes_per_expert * (size_t) slots));
         }
-        state.bindings.push_back({ tensor, entry });
+        if (out == nullptr) {
+            out = &state.bindings;
+        }
+        out->push_back({ tensor, entry });
     }
 
-    static void finalize_pack(layer_state & state) {
-        state.pack_ok = false;
-        const auto & bindings = state.bindings;
+    static void finalize_pack_impl(const std::vector<binding> & bindings,
+                                   std::vector<size_t> & order,
+                                   bool & ok, size_t & pack_base, size_t & pack_stride,
+                                   size_t & pack_bytes, std::string & pack_path) {
+        ok = false;
         if (bindings.empty()) {
             return;
         }
@@ -469,24 +499,208 @@ public:
                 return;
             }
         }
-        state.pack_ok = true;
-        state.pack_base = min_off;
-        state.pack_stride = stride;
-        state.pack_path = path;
-        state.pack_bytes = stride;
+        ok = true;
+        pack_base = min_off;
+        pack_stride = stride;
+        pack_path = path;
+        pack_bytes = stride;
 
-        state.pack_order.resize(bindings.size());
+        order.resize(bindings.size());
         for (size_t i = 0; i < bindings.size(); ++i) {
-            state.pack_order[i] = i;
+            order[i] = i;
         }
-        std::sort(state.pack_order.begin(), state.pack_order.end(), [&](size_t a, size_t b) {
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
             return bindings[a].entry->offset < bindings[b].entry->offset;
         });
     }
 
+    static void finalize_pack(layer_state & state) {
+        finalize_pack_impl(state.bindings, state.pack_order, state.pack_ok,
+                           state.pack_base, state.pack_stride, state.pack_bytes, state.pack_path);
+    }
+
+    static void finalize_dec_pack(layer_state & state) {
+        finalize_pack_impl(state.dec_bindings, state.dec_pack_order, state.dec_pack_ok,
+                           state.dec_pack_base, state.dec_pack_stride, state.dec_pack_bytes, state.dec_pack_path);
+    }
+
     static void clear_layer_cache(layer_state & st) {
-        std::fill(st.slot_to_expert.begin(), st.slot_to_expert.end(), kSlotFree);
+        // keep kSlotPending: an async prefetch worker has claimed that slot and is writing it
+        for (auto & e : st.slot_to_expert) {
+            if (e != kSlotPending) {
+                e = kSlotFree;
+            }
+        }
         std::fill(st.expert_to_slot.begin(), st.expert_to_slot.end(), kSlotFree);
+    }
+
+    // Resolve the decode window geometry from the model (single source of truth) and bind
+    // the per-layer `.dec` tensors. Binding failure logs loudly and falls back to the shared
+    // bank (the correct path) instead of silently pretending the window is active.
+    void resolve_decode_window() {
+        const int32_t want = model.moe_decode_window();
+        if (want < 1) {
+            moe_log("decode-cache: off (--moe-decode-window / LLAMA_MOE_DECODE_WINDOW not set)");
+            return;
+        }
+        if (!shared_bank) {
+            moe_log("decode-cache: off (per-layer window requires the shared slot bank layout)");
+            return;
+        }
+        decode_window = want;
+        prefetch_slots = model.moe_prefetch_slots();
+        {
+            const std::vector<int32_t> per_layer_c = model.moe_layer_windows();
+            layer_width.assign(layers.size(), 0);
+            std::string dist;
+            size_t moe_index = 0;
+            for (size_t il = 0; il < layers.size(); ++il) {
+                auto & st = layers[il];
+                if (!st.enabled) {
+                    continue;
+                }
+                // widths are indexed by routed-layer ordinal; runtime state is indexed by
+                // model layer and also contains dense layers
+                const int32_t c_il = moe_index < per_layer_c.size() ? per_layer_c[moe_index] : decode_window;
+                const int32_t w = c_il + prefetch_slots;
+                st.window_start = 0;
+                st.window_width = w;
+                layer_width[il] = w;
+                // per-layer state is sized by the prefill bank; a window wider than the bank
+                // would index past it
+                if ((size_t) w > st.slot_to_expert.size()) {
+                    st.slot_to_expert.resize((size_t) w, kSlotFree);
+                    st.slot_age.resize((size_t) w, 0);
+                }
+                if (moe_index < 6) {
+                    dist += format("%zu:%d ", moe_index, (int) w);
+                }
+                ++moe_index;
+            }
+            moe_log("decode-cache: per-layer widths %s (first MoE layers %s)",
+                    std::getenv("LLAMA_MOE_LAYER_WINDOWS") ? "on" : "off (uniform)", dist.c_str());
+        }
+        {
+            const char * rows_env = std::getenv("LLAMA_MOE_WINDOW_MAX_ROWS");
+            const int32_t rows_want = std::max(1, rows_env && *rows_env ? std::atoi(rows_env) : 1);
+            int32_t cache_min = 0;
+            for (size_t il = 0; il < layer_width.size() && il < layers.size(); ++il) {
+                if (!layers[il].enabled || layer_width[il] <= 0) {
+                    continue;
+                }
+                if (cache_min == 0 || layer_width[il] < cache_min) {
+                    cache_min = layer_width[il];
+                }
+            }
+            if (cache_min <= 0) {
+                cache_min = decode_window;
+            }
+            const int32_t n_used = (int32_t) model.hparams.n_expert_used();
+            int32_t rows = rows_want;
+            while (rows > 1 && cache_min < std::min(rows * n_used, n_expert)) {
+                rows--;
+            }
+            window_max_rows = rows;
+            if (rows != rows_want) {
+                moe_log("decode-cache: narrowest window %d slots cannot hold %d rows worst-case union (%d), "
+                        "window max rows clamped %d -> %d",
+                        (int) cache_min, (int) rows_want,
+                        (int) std::min(rows_want * n_used, n_expert), (int) rows_want, (int) rows);
+            }
+            moe_log("decode-cache: window covers batch width 1..%d%s", (int) window_max_rows,
+                    window_max_rows > 1 ? " (speculative small batches use the window too)" : " (single-token decode only)");
+        }
+
+        if (decode_window > 0) {
+            int n_dec = 0;
+            int n_dec_pack_ok = 0;
+            std::string fail;
+            for (size_t il = 0; il < model.layers.size() && fail.empty(); ++il) {
+                auto & state = layers[il];
+                if (!state.enabled) {
+                    continue;
+                }
+                const auto & layer = model.layers[il];
+                const std::pair<ggml_tensor *, const char *> fam[4] = {
+                    { layer.ffn_gate_up_exps_dec, "gate_up" },
+                    { layer.ffn_gate_exps_dec,    "gate"    },
+                    { layer.ffn_up_exps_dec,      "up"      },
+                    { layer.ffn_down_exps_dec,    "down"    },
+                };
+                for (int k = 0; k < 4 && fail.empty(); ++k) {
+                    if (!fam[k].first) {
+                        continue;
+                    }
+                    try {
+                        const int32_t expect = layer_width[il] > 0 ? layer_width[il] : decode_window + prefetch_slots;
+                        bind(state, expect, fam[k].first, &state.dec_bindings);
+                    } catch (const std::exception & e) {
+                        ggml_tensor * t = fam[k].first;
+                        fail = format("layer %zu family %s: name=%s ne2=%lld nbytes=%zu win=%d :: %s",
+                                      il, fam[k].second, ggml_get_name(t),
+                                      (long long) t->ne[2], ggml_nbytes(t),
+                                      (int) decode_window, e.what());
+                    }
+                }
+                if (fail.empty() && state.dec_bindings.empty()) {
+                    fail = format("layer %zu has no decode tensors", il);
+                }
+                if (fail.empty()) {
+                    finalize_dec_pack(state);
+                    if (!state.dec_pack_ok) {
+                        fail = format("layer %zu decode bindings are not packed consistently", il);
+                    }
+                }
+                if (fail.empty()) {
+                    for (const auto & b : state.dec_bindings) {
+                        if (!b.tensor->buffer || !ggml_backend_buffer_is_host_addressable(b.tensor->buffer)) {
+                            fail = format("layer %zu decode tensor '%s' is not CPU-addressable",
+                                          il, ggml_get_name(b.tensor));
+                            break;
+                        }
+                    }
+                }
+                if (fail.empty()) {
+                    n_dec++;
+                    n_dec_pack_ok += state.dec_pack_ok;
+                }
+            }
+            if (!fail.empty()) {
+                moe_log("decode-cache: binding failed, falling back to shared bank (window off). reason: %s",
+                        fail.c_str());
+                moe_log("decode-cache: expected width %d = decode_window %d + prefetch %d; "
+                        "if tensor ne2 differs, LLAMA_MOE_DECODE_WINDOW / LLAMA_MOE_LOOKAHEAD_PREFETCH[_DEPTH] "
+                        "differed between model load and runtime",
+                        (int) (decode_window + prefetch_slots), (int) decode_window, (int) prefetch_slots);
+                for (auto & st : layers) {
+                    st.dec_bindings.clear();
+                    st.dec_pack_order.clear();
+                    st.dec_pack_ok = false;
+                }
+                decode_window = 0;
+                prefetch_slots = 0;
+                window_max_rows = 1;
+            } else {
+                moe_log("decode-cache: %d layers bound decode tensors (base cache %d + prefetch %d slots, pack %d/%d)",
+                        n_dec, (int) decode_window, (int) prefetch_slots, n_dec_pack_ok, n_dec);
+            }
+        }
+
+        if (decode_window > 0) {
+            const int32_t n_moe_layers = model.moe_experts_layer_count();
+            const size_t total = (size_t) decode_window * (size_t) n_moe_layers;
+            size_t bytes_per_layer = 0;
+            for (const auto & st : layers) {
+                if (st.enabled && st.pack_bytes > 0) {
+                    bytes_per_layer = st.pack_bytes;
+                    break;
+                }
+            }
+            moe_log("decode-cache: on cache=%d + prefetch=%d slots/layer x %d layers = %zu slots (%.0f MiB, "
+                    "separate from the %d-slot prefill bank)",
+                    (int) decode_window, (int) prefetch_slots, (int) n_moe_layers, total,
+                    (double) total * (double) bytes_per_layer / 1024.0 / 1024.0, (int) n_slots);
+        }
     }
 
     // LLAMA_MOE_F_NOCACHE: whether experts reads bypass the page cache.
@@ -615,9 +829,14 @@ public:
     // Read the packed gate|up|down span of one expert with a single preadv, writing each family
     // straight into its own slot. One syscall, one write per byte: no staging buffer and no
     // second copy into the device buffer.
-    int64_t read_expert_directv(const layer_state & state, int32_t expert, int32_t slot) {
-        const auto & bindings = state.bindings;
-        const auto & order    = state.pack_order;
+    int64_t read_expert_directv(const layer_state & state, int32_t expert, int32_t slot, bool window_mode = false) {
+        // decode reads go into the layer's own `.dec` window tensor; prefill reads go into the
+        // shared prefill view. Both tensor set and file geometry switch together.
+        const std::vector<binding> & bindings = window_mode ? state.dec_bindings   : state.bindings;
+        const std::vector<size_t>  & order    = window_mode ? state.dec_pack_order : state.pack_order;
+        const std::string          & path     = window_mode ? state.dec_pack_path  : state.pack_path;
+        const size_t base   = window_mode ? state.dec_pack_base   : state.pack_base;
+        const size_t stride = window_mode ? state.dec_pack_stride : state.pack_stride;
 
         struct iovec iov[8];
         const int n = (int) order.size();
@@ -631,8 +850,8 @@ public:
             iov[i].iov_len  = b.entry->bytes_per_expert;
             nbytes += b.entry->bytes_per_expert;
         }
-        const int fd = fd_for(state.pack_path);
-        const size_t offset = state.pack_base + (size_t) expert * state.pack_stride;
+        const int fd = fd_for(path);
+        const size_t offset = base + (size_t) expert * stride;
 
         const int64_t t0 = now_ns();
         readv_span(fd, offset, iov, n);
@@ -692,7 +911,7 @@ public:
         }
     }
 
-    install_timing install_packed_wave(layer_state & state, std::vector<pending_install> & pending, int readers) {
+    install_timing install_packed_wave(layer_state & state, std::vector<pending_install> & pending, int readers, bool window_mode) {
         install_timing t;
         const int n = (int) pending.size();
         if (n <= 0) {
@@ -703,7 +922,7 @@ public:
         std::vector<int64_t> dts((size_t) n, 0);
         auto read_one = [&](int i) {
             try {
-                dts[(size_t) i] = read_expert_directv(state, pending[(size_t) i].expert, pending[(size_t) i].slot);
+                dts[(size_t) i] = read_expert_directv(state, pending[(size_t) i].expert, pending[(size_t) i].slot, window_mode);
             } catch (const std::exception & e) {
                 errs[(size_t) i] = e.what();
             }
@@ -722,11 +941,11 @@ public:
             t.pread_max_ns = std::max(t.pread_max_ns, dts[(size_t) i]);
         }
         t.n = n;
-        t.bytes = (size_t) n * state.pack_bytes;
+        t.bytes = (size_t) n * (window_mode ? state.dec_pack_stride : state.pack_bytes);
         return t;
     }
 
-    install_timing install_pending(layer_state & state, std::vector<pending_install> & pending) {
+    install_timing install_pending(layer_state & state, std::vector<pending_install> & pending, bool window_mode) {
         install_timing total;
         const int n = (int) pending.size();
         if (n <= 0) {
@@ -735,7 +954,7 @@ public:
         for (int offset = 0; offset < n; offset += kLesIoChunk) {
             const int n_wave = std::min(kLesIoChunk, n - offset);
             std::vector<pending_install> wave(pending.begin() + offset, pending.begin() + offset + n_wave);
-            const install_timing t = install_packed_wave(state, wave, les_io_threads());
+            const install_timing t = install_packed_wave(state, wave, les_io_threads(), window_mode);
             total.n += t.n;
             total.n_th = std::max(total.n_th, t.n_th);
             total.wall_ns += t.wall_ns;
@@ -829,6 +1048,14 @@ void llama_moe_slot_runtime::add_process_ns(int64_t ns) {
     pimpl->process_ns.fetch_add(ns, std::memory_order_relaxed);
 }
 
+int llama_moe_slot_runtime::decode_window() const {
+    return pimpl->decode_window;
+}
+
+int llama_moe_slot_runtime::window_max_rows() const {
+    return pimpl->window_max_rows;
+}
+
 ggml_tensor * llama_moe_slot_runtime::build_slot_ids_tensor(
         ggml_context * ctx,
         ggml_tensor * expert_ids,
@@ -867,21 +1094,48 @@ void llama_moe_slot_runtime::process(
     // last layer may collect fewer rows (inp_out_ids), which must not change the phase
     const int32_t n_tokens_ub = p.cur.n_layers > 0 ? p.cur.n_tokens : n_rows;
 
+    // Per-layer decode window: small batches use each layer's own `.dec` view and keep their
+    // slot mapping across steps; large batches (prefill) use the shared bank and clear it per
+    // layer. This must match the graph phase (moe_decode_phase): same window_max_rows and
+    // ubatch width. A mismatch would run a layer against the wrong slot segment.
+    const bool window_mode = p.decode_window > 0 && n_tokens_ub <= p.window_max_rows;
+
     // auto mode: bypass the page cache for prefill (large working set), use it for decode
     if (impl::nocache_mode() < 0) {
-        const bool want = n_tokens_ub > 1;
+        const bool want = n_tokens_ub > p.window_max_rows;
         if (p.want_nocache.load(std::memory_order_relaxed) != want) {
             p.want_nocache.store(want, std::memory_order_relaxed);
             p.apply_experts_nocache(want);
         }
     }
 
+    // Entering the window phase (prefill -> decode): the mappings left by prefill refer to
+    // the shared prefill region, which is separate memory from the decode windows, so every
+    // layer's mapping is stale. Clear all layers once. When entering prefill the per-layer
+    // clear below handles each layer as it runs.
+    bool clear_current = false;
+    if (window_mode && !p.was_window) {
+        for (size_t il = 0; il < p.layers.size(); ++il) {
+            if ((int) il == layer) {
+                clear_current = true;
+                continue;
+            }
+            auto & st = p.layers[il];
+            if (!st.enabled) {
+                continue;
+            }
+            std::lock_guard<std::mutex> lk(st.mutex);
+            impl::clear_layer_cache(st);
+        }
+    }
+    p.was_window = window_mode;
+
     std::lock_guard<std::mutex> lock(state.mutex);
 
-    // Shared bank: all layers are views of the same physical slot tensors, so the mapping of
-    // one layer is invalidated by the next layer's reads: clear it on every call. Cross-token
-    // reuse comes from the per-layer decode windows (see the window layout in the model code).
-    if (p.shared_bank) {
+    // Shared bank (prefill phase): all layers are views of the same physical slot tensors, so
+    // the mapping of one layer is invalidated by the next layer's reads: clear it on every
+    // call. Decode reuse comes from the per-layer windows instead.
+    if ((p.shared_bank && !window_mode) || clear_current) {
         impl::clear_layer_cache(state);
     }
 
@@ -904,8 +1158,15 @@ void llama_moe_slot_runtime::process(
         }
     }
 
-    const int32_t alloc_lo = 0;
-    const int32_t alloc_hi = p.n_slots;
+    int32_t alloc_lo = 0;
+    int32_t alloc_hi = p.n_slots;
+    if (window_mode) {
+        // allocate only inside this layer's own window: per-layer LRU does not interfere
+        // across layers and entries survive across steps
+        alloc_lo = state.window_start;
+        const int32_t w_il = state.window_width > 0 ? state.window_width : (p.decode_window + p.prefetch_slots);
+        alloc_hi = state.window_start + w_il;
+    }
     const auto bank_full = [&]() {
         return std::runtime_error(format(
             "layer %d requires more than %d unique experts in one graph; reduce ubatch or increase --moe-slot-bank",
@@ -931,10 +1192,14 @@ void llama_moe_slot_runtime::process(
             }
         }
         if (slot < 0) {
-            // LRU eviction among entries not requested in this call
+            // LRU eviction among entries not requested in this call; slots claimed by an
+            // asynchronous prefetch (kSlotPending) are never touched
             uint64_t oldest = UINT64_MAX;
             for (int32_t candidate = alloc_lo; candidate < alloc_hi; ++candidate) {
                 const int32_t resident = state.slot_to_expert[(size_t) candidate];
+                if (resident == kSlotPending) {
+                    continue;
+                }
                 if (resident >= 0 && request_index[(size_t) resident] < 0 &&
                     state.slot_age[(size_t) candidate] < oldest) {
                     oldest = state.slot_age[(size_t) candidate];
@@ -957,7 +1222,7 @@ void llama_moe_slot_runtime::process(
     }
 
     const int64_t t_inst0 = now_ns();
-    const impl::install_timing timing = p.install_pending(state, pending);
+    const impl::install_timing timing = p.install_pending(state, pending, window_mode);
     p.install_ns.fetch_add(now_ns() - t_inst0, std::memory_order_relaxed);
 
     // refresh the LRU ages: the later a position in the batch, the newer its entry

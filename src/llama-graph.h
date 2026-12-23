@@ -907,6 +907,12 @@ struct llm_graph_params {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
     llama_moe_slot_runtime       * moe_slots = nullptr;
+    // LES phase: true when the FFN must use the per-layer decode window tensors instead of
+    // the shared prefill views. Must take part in allow_reuse(): the graph embeds tensor
+    // pointers, so reusing a prefill graph for a decode step (or the reverse) would run one
+    // phase against the other phase's slot layout. n_tokens alone does not distinguish a
+    // single-token prefill from decode.
+    bool moe_decode_phase = false;
 
     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
@@ -1015,7 +1021,8 @@ struct llm_graph_params {
             cvec  == other.cvec  &&
             loras == other.loras &&
             cross == other.cross &&
-            moe_slots == other.moe_slots;
+            moe_slots == other.moe_slots &&
+            moe_decode_phase == other.moe_decode_phase;
     }
 };
 
@@ -1186,6 +1193,7 @@ struct llm_graph_context {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
     llama_moe_slot_runtime       * moe_slots;
+    bool                           moe_decode_phase;
 
     const llama_hadamard * hdmd;
 

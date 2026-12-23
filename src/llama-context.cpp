@@ -3527,6 +3527,12 @@ llm_graph_params llama_context::graph_params(
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
         /*.moe_slots   =*/ moe_slots.get(),
+        // LES phase: matches the slot runtime's window_mode exactly (same window_max_rows).
+        // It decides both which slot region the runtime writes and which tensor set the graph
+        // uses (per-layer `.dec` views vs the shared prefill views); a mismatch would run a
+        // layer against the wrong slot segment and silently read wrong expert weights.
+        /*.moe_decode_phase =*/ moe_slots != nullptr && moe_slots->decode_window() > 0 &&
+                                ubatch.n_tokens <= (uint32_t) moe_slots->window_max_rows(),
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
