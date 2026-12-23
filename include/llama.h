@@ -368,6 +368,13 @@ extern "C" {
         // with the official MoE cache (moe_cache_size).
         int32_t moe_slot_bank;
 
+        // LES per-layer decode window: number of resident expert slots **per layer** that
+        // persist across steps. The decode window tensors are separate views after the
+        // shared prefill region of each expert family, so a prefill cannot overwrite them.
+        // Zero = off (no per-layer window). Clamped to [n_expert_used, 1024] per layer and
+        // may be overridden by LLAMA_MOE_DECODE_WINDOW.
+        int32_t moe_decode_window;
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool check_tensors;   // validate model tensor data

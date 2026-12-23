@@ -33,9 +33,15 @@ public:
     // Accumulate the time spent in process() (inside the custom op).
     void add_process_ns(int64_t ns);
 
+    // Per-layer decode window width (cache slots, 0 = disabled).
+    int decode_window() const;
+    // Largest ubatch token count the decode window serves (1 = single-token decode only).
+    // The graph phase (moe_decode_phase) and the runtime window_mode use this same value.
+    int window_max_rows() const;
+
 private:
     static void map_custom(ggml_tensor * dst, const ggml_tensor * src, int ith, int nth, void * userdata);
 
-    struct impl;
+    class impl;
     std::unique_ptr<impl> pimpl;
 };

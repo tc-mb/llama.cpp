@@ -631,6 +631,7 @@ struct common_params {
     bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
 
     int32_t moe_slot_bank      = 0;     // LES slot bank: resident routed expert slots (0 = map the experts with the file)
+    int32_t moe_decode_window  = 0;     // LES decode window: resident expert slots per layer, reused across steps (0 = off)
 
     std::string kv_offload_dir; // directory for the mapped K/V file of the sparse attention layers, empty = off
 

@@ -27,10 +27,29 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader & ml) {
     const int n_dense = (int) hparams.n_layer_dense_lead;
     const int64_t prefill_cap = moe_slot_bank_size();
 
-    // LES slot bank: group the routed expert family tensors by (family, bytes_per_expert).
-    // Each group shares one physical base allocation and every layer gets a window view into
-    // it. Mixed quantization must be grouped: a window view addresses slots by its own expert
-    // stride, so layers with different bytes_per_expert cannot share a base.
+    // LES decode window physical layout: one base per (family, bytes_per_expert) group.
+    //   base: ne[2] = prefill capacity + sum(layer window widths in the group)
+    //     ├─ prefill view (shared by the group): offset 0, ne[2] = prefill capacity
+    //     └─ decode view (one per layer)       : offset prefill capacity + widths of previous
+    //                                            layers, ne[2] = c_layer + K
+    // The prefill region and every decode window are physically separate, so prefill cannot
+    // overwrite experts kept in a decode window. Grouping by bytes_per_expert is mandatory:
+    // a view addresses slots by its own expert stride, so mixed-tier layers alias onto one
+    // base would silently overwrite each other.
+    const int64_t dec_c = moe_decode_window();
+    const int64_t k_pf  = moe_prefetch_slots();
+    const std::vector<int32_t> layer_c = moe_layer_windows();
+    const bool dec_enabled = dec_c > 0 && !layer_c.empty();
+
+    auto moe_idx_of = [&](int il) { return il - n_dense; };
+    auto width_of = [&](int il) -> int64_t {
+        const int mi = moe_idx_of(il);
+        if (!dec_enabled || mi < 0 || mi >= (int) layer_c.size()) {
+            return 0;
+        }
+        return (int64_t) layer_c[(size_t) mi] + k_pf;
+    };
+
     const llm_tensor fam_ids[4] = {
         LLM_TENSOR_FFN_GATE_UP_EXPS, LLM_TENSOR_FFN_GATE_EXPS,
         LLM_TENSOR_FFN_UP_EXPS,      LLM_TENSOR_FFN_DOWN_EXPS,
@@ -46,6 +65,24 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader & ml) {
             }
         }
     }
+
+    // the leading layer of each group allocates the base; early layers are sized before the
+    // group views are created
+    std::map<std::string, int64_t> group_slots;
+    for (int fi = 0; fi < 4; ++fi) {
+        for (const auto & kv : groups[fi]) {
+            int64_t total = 0;
+            for (int il : kv.second) {
+                total += width_of(il);
+            }
+            group_slots[tn(fam_ids[fi], "weight", kv.second.front()).str()] =
+                dec_enabled ? (prefill_cap + total) : prefill_cap;
+        }
+    }
+    auto slots_for = [&](const LLM_TN_IMPL & name) -> int64_t {
+        const auto it = group_slots.find(name.str());
+        return it == group_slots.end() ? prefill_cap : it->second;
+    };
 
     auto create_routed_tensor = [&](const LLM_TN_IMPL & tensor_name,
                                     const std::initializer_list<int64_t> & dims,
@@ -85,7 +122,7 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader & ml) {
                 tensor_name.str().c_str(), ggml_nbytes(tensor),
                 entry->bytes_per_expert * (size_t) n_expert));
         }
-        ml.virtualize_expert_tensor(tensor, n_expert, prefill_cap, entry->type, entry->bytes_per_expert);
+        ml.virtualize_expert_tensor(tensor, n_expert, slots_for(tensor_name), entry->type, entry->bytes_per_expert);
         return tensor;
     };
 
@@ -155,17 +192,21 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader & ml) {
     }
 
     // one physical base per (family, bytes_per_expert) group; every layer of the group gets a
-    // window view of `prefill_cap` slots at offset 0 (the shared prefill bank)
+    // prefill window view at offset 0 and (when enabled) its own decode window after it
     struct fam_t {
         ggml_tensor * llama_layer::* pf;
+        ggml_tensor * llama_layer::* pf_dec;
     };
     const fam_t fams[4] = {
-        { &llama_layer::ffn_gate_up_exps },
-        { &llama_layer::ffn_gate_exps },
-        { &llama_layer::ffn_up_exps },
-        { &llama_layer::ffn_down_exps },
+        { &llama_layer::ffn_gate_up_exps, &llama_layer::ffn_gate_up_exps_dec },
+        { &llama_layer::ffn_gate_exps,    &llama_layer::ffn_gate_exps_dec    },
+        { &llama_layer::ffn_up_exps,      &llama_layer::ffn_up_exps_dec      },
+        { &llama_layer::ffn_down_exps,    &llama_layer::ffn_down_exps_dec    },
     };
 
+    size_t resident = 0;
+    int n_grp = 0;
+    int n_win = 0;
     for (int fi = 0; fi < 4; ++fi) {
         for (const auto & kv : groups[fi]) {
             const std::vector<int> & members = kv.second;
@@ -181,6 +222,8 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader & ml) {
                 throw std::runtime_error(format(
                     "MoE group for '%s' has no usable experts entry", ggml_get_name(base)));
             }
+            resident += ggml_nbytes(base);
+            n_grp++;
 
             // only the base allocates memory; the other layers alias it
             for (size_t j = 1; j < members.size(); ++j) {
@@ -189,7 +232,8 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader & ml) {
                     ml.alias_expert_slot_tensor(t, base);
                 }
             }
-            // turn every layer, the base included, into a view with a bounded ne[2]
+            // turn every layer, the base included, into a bounded prefill view; the base's
+            // own ne[2] is the whole group capacity and can exceed Metal's mul_mat_id limit
             for (size_t j = 0; j < members.size(); ++j) {
                 auto & L = layers[members[j]];
                 const std::string orig = ggml_get_name(j == 0 ? base : L.*fams[fi].pf);
@@ -198,9 +242,27 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader & ml) {
                 }
                 L.*fams[fi].pf = ml.window_expert_slot_tensor(
                     orig.c_str(), base, 0, prefill_cap, e->bytes_per_expert);
+                n_win++;
+                if (dec_enabled) {
+                    const std::string n2 = format("%s.dec", ggml_get_name(L.*fams[fi].pf));
+                    int64_t off = prefill_cap;
+                    for (size_t k = 0; k < j; ++k) {
+                        off += width_of(members[k]);
+                    }
+                    L.*fams[fi].pf_dec = ml.window_expert_slot_tensor(
+                        n2.c_str(), base, off, width_of(members[j]), e->bytes_per_expert);
+                }
             }
         }
     }
+
+    LLAMA_LOG_INFO(
+            "%s: MoE slot bank %d groups (family x quant), %.2f MiB resident; %d prefill windows%s\n",
+            __func__, n_grp, resident / 1024.0 / 1024.0, n_win,
+            dec_enabled ? format(", %d decode windows (c=%d, layer widths %s)",
+                                 n_win, (int) dec_c,
+                                 std::getenv("LLAMA_MOE_LAYER_WINDOWS") ? "on" : "off").c_str()
+                        : " (no decode windows)");
 }
 
 std::unique_ptr<llm_graph_context> llama_model_minicpm5_moe::build_arch_graph(const llm_graph_params & params) const {
@@ -282,18 +344,28 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
 
         // MoE or dense FFN
         if ((uint32_t)il >= hparams.n_layer_dense_lead) {
+            // LES phase selection: decode uses the per-layer window tensor (view into the
+            // layer's own slot segment), prefill uses the shared prefill view; ne[2] differs
+            const auto & L = model.layers[il];
+            ggml_tensor * p_up   = moe_decode_phase && L.ffn_up_exps_dec      ? L.ffn_up_exps_dec      : L.ffn_up_exps;
+            ggml_tensor * p_gate = moe_decode_phase && L.ffn_gate_exps_dec    ? L.ffn_gate_exps_dec    : L.ffn_gate_exps;
+            ggml_tensor * p_down = moe_decode_phase && L.ffn_down_exps_dec    ? L.ffn_down_exps_dec    : L.ffn_down_exps;
+            ggml_tensor * p_gu   = moe_decode_phase && L.ffn_gate_up_exps_dec ? L.ffn_gate_up_exps_dec : L.ffn_gate_up_exps;
+
             ggml_tensor * moe_out = build_moe_ffn(cur,
-                    model.layers[il].ffn_gate_inp,
-                    model.layers[il].ffn_up_exps,
-                    model.layers[il].ffn_gate_exps,
-                    model.layers[il].ffn_down_exps,
-                    model.layers[il].ffn_exp_probs_b,
+                    L.ffn_gate_inp,
+                    p_up,
+                    p_gate,
+                    p_down,
+                    L.ffn_exp_probs_b,
                     n_expert, n_expert_used,
                     LLM_FFN_SILU,
                     hparams.expert_weights_norm,
                     hparams.expert_weights_scale,
                     (llama_expert_gating_func_type) hparams.expert_gating_func,
-                    il);
+                    il,
+                    nullptr,
+                    p_gu);
             cb(moe_out, "ffn_moe_out", il);
 
             // shared expert

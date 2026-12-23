@@ -371,6 +371,12 @@ struct llama_layer {
     struct ggml_tensor * ffn_down_exps     = nullptr;
     struct ggml_tensor * ffn_up_exps       = nullptr;
     struct ggml_tensor * ffn_gate_up_exps  = nullptr;
+    // LES decode window views: one per layer, offset after the shared prefill region,
+    // ne[2] = c_layer + prefetch slots (small, so every layer has its own slot space)
+    struct ggml_tensor * ffn_gate_exps_dec    = nullptr;
+    struct ggml_tensor * ffn_down_exps_dec    = nullptr;
+    struct ggml_tensor * ffn_up_exps_dec      = nullptr;
+    struct ggml_tensor * ffn_gate_up_exps_dec = nullptr;
     struct ggml_tensor * ffn_gate_inp_b    = nullptr;
     struct ggml_tensor * ffn_gate_exps_b   = nullptr;
     struct ggml_tensor * ffn_down_exps_b   = nullptr;
@@ -1076,6 +1082,17 @@ struct llama_model {
     // entry of a routed tensor in the LES expert layout (tolerates the ".dec" suffix of a
     // decode window view), nullptr when the model has no expert layout
     const llama_moe_experts_entry * moe_experts_entry(const char * tensor_name) const;
+
+    // LES decode window: slots per layer that survive across steps (0 = off).
+    // Single source of truth for both the model tensor layout and the slot runtime.
+    int32_t moe_decode_window() const;
+    // Per-layer cache widths, indexed by routed-layer ordinal (dense layers skipped).
+    // Uniform moe_decode_window() unless LLAMA_MOE_LAYER_WINDOWS overrides some layers.
+    std::vector<int32_t> moe_layer_windows() const;
+    int32_t moe_layer_windows_total() const;
+    // Prefetch staging slots per layer (K). Must match the slot runtime's lookahead depth
+    // so every `.dec` tensor is decode_window + moe_prefetch_slots() slots wide.
+    int32_t moe_prefetch_slots() const;
 
     ggml_backend_buffer_type_t select_buft(int il) const;
 

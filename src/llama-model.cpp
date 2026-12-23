@@ -1925,9 +1925,9 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
             pimpl->moe_experts->expert_used_count() != (int32_t) hparams.n_expert_used()) {
             throw std::runtime_error("LES expert layout counts do not match model metadata");
         }
-        if (arch != LLM_ARCH_MINICPM5_MOE) {
+        if (arch != LLM_ARCH_MINICPM5_MOE && arch != LLM_ARCH_QWEN35MOE) {
             // the per-arch routed tensor creation is wired up block by block
-            throw std::runtime_error("moe_slot_bank is currently implemented only for minicpm5_moe");
+            throw std::runtime_error("moe_slot_bank is currently implemented only for minicpm5_moe and qwen35moe");
         }
 
         if (params.moe_slot_bank < (int32_t) hparams.n_expert_used()) {
@@ -3473,6 +3473,7 @@ llama_model_params llama_model_default_params() {
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
         /*.moe_slot_bank               =*/ 0,
+        /*.moe_decode_window           =*/ 0,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,
@@ -4025,6 +4026,135 @@ const llama_moe_experts_entry * llama_model::moe_experts_entry(const char * tens
         name.resize(name.size() - 4);
     }
     return pimpl->moe_experts->find(name.c_str());
+}
+
+int32_t llama_model::moe_decode_window() const {
+    if (!pimpl->moe_experts) {
+        return 0;
+    }
+    const int32_t n_moe = pimpl->moe_experts->layer_count();
+    if (n_moe <= 0) {
+        return 0;
+    }
+
+    // The environment variable takes precedence (for A/B without changing the command line),
+    // then the model parameter. Both empty = off. Both the model layout and the runtime use
+    // this one function, so the window width has a single source of truth.
+    const char * s = std::getenv("LLAMA_MOE_DECODE_WINDOW");
+    int32_t want;
+    if (s && *s) {
+        want = std::strcmp(s, "auto") == 0 ? params.moe_slot_bank / n_moe : std::atoi(s);
+        // "0" means off, not auto: an explicit 0 must not fall through to bank / layers
+        if (want <= 0) {
+            return 0;
+        }
+    } else {
+        want = params.moe_decode_window;
+        if (want <= 0) {
+            return 0;
+        }
+    }
+
+    // lower bound: one step must be able to hold the experts one layer uses, otherwise the
+    // layer always fails to allocate; upper bound: each layer's ne[2] is the window width and
+    // Metal's mul_mat_id requires ne[2] <= 1024 (per tensor, not total)
+    const int32_t lo = (int32_t) std::max<int64_t>(1, hparams.n_expert_used());
+    if (want < lo) {
+        LLAMA_LOG_WARN("%s: MoE decode window %d < n_expert_used %d, clamped up\n",
+                __func__, (int) want, (int) lo);
+        want = lo;
+    }
+    return std::min(want, 1024);
+}
+
+std::vector<int32_t> llama_model::moe_layer_windows() const {
+    std::vector<int32_t> out;
+    if (!pimpl->moe_experts) {
+        return out;
+    }
+    const int32_t n_moe = pimpl->moe_experts->layer_count();
+    if (n_moe <= 0) {
+        return out;
+    }
+    const int32_t base = moe_decode_window();
+    out.assign((size_t) n_moe, base);
+    if (base <= 0) {
+        return out; // window disabled
+    }
+
+    const char * s = std::getenv("LLAMA_MOE_LAYER_WINDOWS");
+    if (!s || !*s) {
+        return out; // no per-layer override = uniform
+    }
+
+    // parse overrides like "0:128,1:80"; invalid items are ignored (fall back to uniform
+    // rather than crash)
+    const char * p = s;
+    while (*p) {
+        while (*p == ' ' || *p == ',') {
+            ++p;
+        }
+        if (!*p) {
+            break;
+        }
+        char * end = nullptr;
+        const long il = std::strtol(p, &end, 10);
+        if (end == p || *end != ':') {
+            break;
+        }
+        p = end + 1;
+        const long w = std::strtol(p, &end, 10);
+        if (end == p) {
+            break;
+        }
+        p = end;
+        if (il >= 0 && il < n_moe && w > 0) {
+            const int32_t lo = (int32_t) std::max<int64_t>(1, hparams.n_expert_used());
+            out[(size_t) il] = (int32_t) std::min<long>(std::max<long>(w, lo), 1024);
+        }
+    }
+    return out;
+}
+
+int32_t llama_model::moe_layer_windows_total() const {
+    const auto w = moe_layer_windows();
+    int32_t sum = 0;
+    for (int32_t x : w) {
+        sum += x;
+    }
+    return sum;
+}
+
+int32_t llama_model::moe_prefetch_slots() const {
+    if (!pimpl->moe_experts) {
+        return 0;
+    }
+    // This must mirror the slot runtime's lookahead prefetch defaults exactly. Every `.dec`
+    // tensor is decode_window + moe_prefetch_slots() slots wide, and the runtime sizes its
+    // own window from the same depth; if the two disagree the runtime rejects the tensors
+    // and the decode window silently falls back to the shared bank.
+    //
+    // The prefetch is on whenever experts stream, so the default is on here too. Only an
+    // explicit LLAMA_MOE_LOOKAHEAD_PREFETCH=0 turns it off.
+    const char * s = std::getenv("LLAMA_MOE_LOOKAHEAD_PREFETCH");
+    if (s && s[0] == '0') {
+        return 0;
+    }
+    int32_t k = 8;
+    if (const char * d = std::getenv("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH")) {
+        const int v = std::atoi(d);
+        if (v >= 0 && v <= 16) { // kMaxDepth; out of range keeps the default, as the runtime does
+            k = v;
+        }
+    }
+    // Same capacity guard as the runtime: it drops the depth to 0 when the per-layer view is
+    // narrower than 2*depth+8. Reproduce it so the tensor width follows.
+    const int32_t view = (hparams.n_expert > 0 && params.moe_slot_bank >= (int32_t) (2 * hparams.n_expert))
+                       ? (int32_t) hparams.n_expert : params.moe_slot_bank;
+    if (view > 0 && view < 2 * k + 8) {
+        return 0;
+    }
+    return k;
 }
 
 ggml_tensor * llama_model_base::create_packed_expert_view(llama_model_loader & ml, const LLM_TN_IMPL & tn,
