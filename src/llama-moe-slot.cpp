@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -226,6 +227,214 @@ void moe_log(const char * fmt, ...) {
     LLAMA_LOG_INFO("[les] %s\n", buf);
 }
 
+// Cross-layer lookahead prefetch (decode only, window mode).
+//
+// The model graph computes the next MoE layer's top-K expert ids from the current hidden
+// state (the next layer's router applied to this layer's normed hidden state) and attaches
+// them to this layer's slot-mapping CPU op. After this layer has delivered its own experts
+// to the GPU, the predictor's ids are handed to a worker that reads those experts into the
+// NEXT layer's decode window while the GPU is still busy with this layer.
+//
+// The worker claims a slot in the target layer's window under that layer's mutex
+// (kSlotPending), reads outside the lock, and publishes under the lock. It never waits for
+// the main thread and the main thread never waits for it: a prediction that has not been
+// published by the time the target layer runs is simply a miss and is read on the critical
+// path as usual.
+struct lookahead_expert_prefetch {
+    static constexpr int32_t kMaxDepth = 16;
+
+    // returns true when the expert was read and published into the target layer's window
+    using read_expert_fn = std::function<bool(int, int)>;
+
+    bool enabled = false;
+    int32_t depth = 0;   // predicted ids carried by the graph / reserved slots K
+    int32_t read_n = 0;  // how many of the predicted ids to actually read (0 = predict only)
+    int32_t n_expert = 0;
+    int32_t last_moe_layer = -1;
+    // window mode: the worker writes into the target layer's own decode window (the only
+    // mode in this build; the shared bank has no separate decode tensors)
+    bool window_mode = true;
+
+    read_expert_fn read_fn;
+
+    std::thread th;
+    std::mutex mtx;
+    std::condition_variable cv_go;
+    std::condition_variable cv_done;
+    bool quit = false;
+    bool job_pending = false;
+    bool job_running = false;
+    int32_t job_layer = -1;
+    int32_t job_n = 0;
+    int32_t job_expert[kMaxDepth] = {};
+    int32_t arm_layer = -1;
+    int32_t arm_n = 0;
+
+    std::atomic<uint64_t> n_armed{0};
+    std::atomic<uint64_t> n_arm_skipped{0};    // previous job still running -> dropped
+    std::atomic<uint64_t> n_pred_read{0};      // experts read by the worker
+    std::atomic<uint64_t> n_pred_published{0}; // prefetched experts published into a window
+    std::atomic<uint64_t> n_pred_cached{0};    // predictions skipped (already in the window)
+    std::atomic<uint64_t> n_predict_only{0};   // arm calls with read_n == 0
+
+    void init(int32_t experts, int32_t last_moe, int32_t want_depth, read_expert_fn fn) {
+        n_expert = experts;
+        last_moe_layer = last_moe;
+        read_fn = std::move(fn);
+        depth = std::max(0, std::min(want_depth, kMaxDepth));
+        if (depth <= 0) {
+            enabled = false;
+            moe_log("lookahead-prefetch: off (depth=0)");
+            return;
+        }
+        const char * rs = std::getenv("LLAMA_MOE_PREFETCH_READ");
+        read_n = rs ? std::atoi(rs) : depth;
+        if (read_n < 0 || read_n > depth) {
+            read_n = depth;
+        }
+        enabled = true;
+        th = std::thread([this]() { worker(); });
+        moe_log("lookahead-prefetch: on depth=%d read=%d window=on", (int) depth, (int) read_n);
+    }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            quit = true;
+        }
+        cv_go.notify_all();
+        if (th.joinable()) {
+            th.join();
+        }
+        enabled = false;
+    }
+
+    void reset() {
+        std::lock_guard<std::mutex> lk(mtx);
+        arm_layer = -1;
+        arm_n = 0;
+    }
+
+    void report() const {
+        if (n_armed.load(std::memory_order_relaxed) == 0) {
+            return;
+        }
+        moe_log("lookahead-prefetch: armed=%llu skipped=%llu read=%llu published=%llu cached=%llu predict_only=%llu",
+                (unsigned long long) n_armed.load(std::memory_order_relaxed),
+                (unsigned long long) n_arm_skipped.load(std::memory_order_relaxed),
+                (unsigned long long) n_pred_read.load(std::memory_order_relaxed),
+                (unsigned long long) n_pred_published.load(std::memory_order_relaxed),
+                (unsigned long long) n_pred_cached.load(std::memory_order_relaxed),
+                (unsigned long long) n_predict_only.load(std::memory_order_relaxed));
+    }
+
+    void arm(int32_t layer_next, const std::vector<int32_t> & candidates) {
+        if (!enabled || layer_next < 0 || layer_next > last_moe_layer || candidates.empty()) {
+            return;
+        }
+        if (read_n <= 0) {
+            n_predict_only.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        std::lock_guard<std::mutex> lk(mtx);
+        if (job_pending || job_running) {
+            n_arm_skipped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        job_layer = layer_next;
+        job_n = 0;
+        std::vector<uint8_t> seen((size_t) n_expert, 0);
+        for (int32_t e : candidates) {
+            if (job_n >= read_n) {
+                break;
+            }
+            if (e < 0 || e >= n_expert || seen[(size_t) e]) {
+                continue;
+            }
+            seen[(size_t) e] = 1;
+            job_expert[job_n++] = e;
+        }
+        if (job_n <= 0) {
+            return;
+        }
+        for (int k = job_n; k < kMaxDepth; ++k) {
+            job_expert[k] = -1;
+        }
+        job_pending = true;
+        n_armed.fetch_add(1, std::memory_order_relaxed);
+        cv_go.notify_one();
+    }
+
+    void worker() {
+        for (;;) {
+            int32_t layer = -1;
+            int32_t n = 0;
+            int32_t ex[kMaxDepth];
+            {
+                std::unique_lock<std::mutex> lk(mtx);
+                cv_go.wait(lk, [this]() { return quit || job_pending; });
+                if (quit) {
+                    return;
+                }
+                job_pending = false;
+                job_running = true;
+                layer = job_layer;
+                n = job_n;
+                memcpy(ex, job_expert, sizeof(ex));
+            }
+            const int n_th = std::max(1, std::min(les_io_threads(), n));
+            auto read_at = [&](int k) {
+                if (k < 0 || k >= n || ex[k] < 0) {
+                    return;
+                }
+                try {
+                    if (read_fn(layer, ex[k])) {
+                        n_pred_read.fetch_add(1, std::memory_order_relaxed);
+                        n_pred_published.fetch_add(1, std::memory_order_relaxed);
+                    }
+                } catch (...) {
+                    // install_prefetch_into_window already released its claimed slot;
+                    // drop this expert and keep prefetching the rest of the batch
+                    ex[k] = -1;
+                }
+            };
+            if (n_th == 1) {
+                for (int k = 0; k < n; ++k) {
+                    read_at(k);
+                }
+            } else {
+                // Do not run inside LesIoPool: the main thread holds a layer mutex while it
+                // calls into the pool, and a pool thread taking that same layer mutex for
+                // the target window would deadlock on the second layer.
+                std::atomic<int> next{0};
+                std::vector<std::thread> helpers;
+                helpers.reserve((size_t) n_th);
+                for (int t = 0; t < n_th; ++t) {
+                    helpers.emplace_back([&]() {
+                        for (;;) {
+                            const int k = next.fetch_add(1, std::memory_order_relaxed);
+                            if (k >= n) {
+                                break;
+                            }
+                            read_at(k);
+                        }
+                    });
+                }
+                for (auto & h : helpers) {
+                    h.join();
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                arm_layer = layer;
+                arm_n = n;
+                job_running = false;
+            }
+            cv_done.notify_all();
+        }
+    }
+};
+
 } // namespace
 
 class llama_moe_slot_runtime::impl {
@@ -332,6 +541,14 @@ public:
     std::vector<int32_t> layer_width;
     bool was_window = false;
 
+    // next-layer lookahead prediction / prefetch (decode only)
+    lookahead_expert_prefetch lookahead;
+    ggml_tensor * lookahead_pending = nullptr;
+    // per-layer predicted expert ids (handed over by the previous layer's CPU op); used by
+    // the eviction protection of the target layer
+    std::vector<std::vector<int32_t>> predicted;
+    std::mutex pred_mtx;
+
     uint64_t n_prefill_ubatch = 0;
     uint64_t n_decode_step = 0;
     ubatch_acc cur;
@@ -345,7 +562,8 @@ public:
         n_expert((int32_t) model.hparams.n_expert),
         n_slots(model.moe_slot_bank_size()),
         layers(model.layers.size()),
-        userdata(model.layers.size()) {
+        userdata(model.layers.size()),
+        predicted(model.layers.size()) {
         for (size_t il = 0; il < model.layers.size(); ++il) {
             auto & state = layers[il];
             const auto & layer = model.layers[il];
@@ -427,12 +645,26 @@ public:
         moe_log("experts page cache policy: page cache (F_NOCACHE is not available on this platform)");
 #endif
         resolve_decode_window();
+
+        // Lookahead prefetch writes into each target layer's decode window, so it requires
+        // the per-layer window. The depth is the same K the model sized every `.dec` tensor
+        // with; with the window off there is nowhere to stage a prefetch.
+        if (decode_window > 0 && prefetch_slots > 0) {
+            lookahead.init(n_expert, last_moe_layer, prefetch_slots,
+                    [this](int layer, int expert) { return install_prefetch_into_window(layer, expert); });
+        } else {
+            moe_log("lookahead-prefetch: off (%s)", decode_window <= 0
+                    ? "decode window disabled"
+                    : "K=0 (LLAMA_MOE_LOOKAHEAD_PREFETCH=0)");
+        }
     }
 
     ~impl() {
+        lookahead.stop();
         if (cur.n_layers > 0) {
             flush_ubatch();
         }
+        lookahead.report();
         log_io("final");
         for (const auto & item : fds) {
 #ifdef _WIN32
@@ -700,6 +932,128 @@ public:
                     "separate from the %d-slot prefill bank)",
                     (int) decode_window, (int) prefetch_slots, (int) n_moe_layers, total,
                     (double) total * (double) bytes_per_layer / 1024.0 / 1024.0, (int) n_slots);
+        }
+    }
+
+    // Claim a slot in the target layer's decode window for an asynchronous prefetch.
+    // The caller must hold st.mutex. The slot is marked kSlotPending until the read finishes;
+    // main-path allocation/eviction skips pending slots so an in-flight write is never
+    // overwritten. Returns -1 when the expert is already in the window or there is no room.
+    int32_t claim_slot_in_window(layer_state & st, int32_t expert) {
+        if (decode_window <= 0 || expert < 0 || expert >= n_expert) {
+            return -1;
+        }
+        if (st.expert_to_slot[(size_t) expert] >= 0) {
+            return -1; // already in the window: the read would be wasted
+        }
+        const int32_t w_il = st.window_width > 0 ? st.window_width : (decode_window + prefetch_slots);
+        const int32_t lo = st.window_start;
+        const int32_t hi = st.window_start + w_il;
+        int32_t slot = -1;
+        for (int32_t cand = lo; cand < hi; ++cand) {
+            if (st.slot_to_expert[(size_t) cand] == kSlotFree) {
+                slot = cand;
+                break;
+            }
+        }
+        if (slot < 0) {
+            uint64_t oldest = UINT64_MAX;
+            for (int32_t cand = lo; cand < hi; ++cand) {
+                const int32_t resident = st.slot_to_expert[(size_t) cand];
+                if (resident == kSlotPending) {
+                    continue;
+                }
+                if (st.slot_age[(size_t) cand] < oldest) {
+                    oldest = st.slot_age[(size_t) cand];
+                    slot = cand;
+                }
+            }
+        }
+        if (slot < 0) {
+            return -1;
+        }
+        const int32_t evicted = st.slot_to_expert[(size_t) slot];
+        if (evicted >= 0) {
+            st.expert_to_slot[(size_t) evicted] = kSlotFree;
+        }
+        st.slot_to_expert[(size_t) slot] = kSlotPending;
+        return slot;
+    }
+
+    // Publish a finished prefetch. The caller must hold st.mutex. Returns false when the main
+    // path already installed the same expert in the meantime (the data is dropped and the
+    // claimed slot released).
+    bool publish_slot_in_window(layer_state & st, int32_t expert, int32_t slot) {
+        if (st.expert_to_slot[(size_t) expert] >= 0) {
+            st.slot_to_expert[(size_t) slot] = kSlotFree;
+            return false;
+        }
+        st.slot_to_expert[(size_t) slot] = expert;
+        st.expert_to_slot[(size_t) expert] = slot;
+        st.slot_age[(size_t) slot] = ++st.age;
+        return true;
+    }
+
+    // Run one prefetch job item: claim a slot in the target layer's window, read into the
+    // `.dec` tensor outside the layer lock, then publish. On a failed read the claimed slot
+    // is released (never left kSlotPending forever) before the error propagates.
+    bool install_prefetch_into_window(int layer, int32_t expert) {
+        if (layer < 0 || layer >= (int) layers.size() || decode_window <= 0 || prefetch_slots <= 0) {
+            return false;
+        }
+        auto & st = layers[(size_t) layer];
+        if (!st.enabled || expert < 0 || expert >= n_expert) {
+            return false;
+        }
+        int32_t slot = -1;
+        {
+            std::lock_guard<std::mutex> lock(st.mutex);
+            slot = claim_slot_in_window(st, expert);
+        }
+        if (slot < 0) {
+            return false;
+        }
+        try {
+            read_expert_directv(st, expert, slot, /*window_mode=*/true);
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(st.mutex);
+            if (st.slot_to_expert[(size_t) slot] == kSlotPending) {
+                st.slot_to_expert[(size_t) slot] = kSlotFree;
+            }
+            throw;
+        }
+        std::lock_guard<std::mutex> lock(st.mutex);
+        return publish_slot_in_window(st, expert, slot);
+    }
+
+    // Hand the next layer's predicted experts to the lookahead machinery (decode only).
+    // Called from the layer-(target-1) CPU op: process() for a MoE layer, or the
+    // prediction-only op of a leading dense layer (map_custom_lookahead_only).
+    void arm_lookahead(int32_t target, const std::vector<int32_t> & pred) {
+        if (target < 0 || (size_t) target >= layers.size() || !layers[(size_t) target].enabled) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(pred_mtx);
+            predicted[(size_t) target] = pred;
+        }
+        // Drop predictions that are already resident in the target layer's window: they need
+        // no read, and leaving them in the batch only makes the worker run longer (arm drops
+        // a new job while the previous one is still running).
+        std::vector<int32_t> need_read;
+        need_read.reserve(pred.size());
+        {
+            auto & tgt = layers[(size_t) target];
+            std::lock_guard<std::mutex> lk(tgt.mutex);
+            for (int32_t e : pred) {
+                if (e >= 0 && e < n_expert && tgt.expert_to_slot[(size_t) e] < 0) {
+                    need_read.push_back(e);
+                }
+            }
+        }
+        lookahead.n_pred_cached.fetch_add(pred.size() - need_read.size(), std::memory_order_relaxed);
+        if (!need_read.empty()) {
+            lookahead.arm(target, need_read);
         }
     }
 
@@ -1031,6 +1385,51 @@ void llama_moe_slot_runtime::map_custom(
     data->runtime->add_process_ns(now_ns() - t0);
 }
 
+void llama_moe_slot_runtime::map_custom_lookahead(
+        ggml_tensor * dst,
+        const ggml_tensor * a,
+        const ggml_tensor * b,
+        int ith,
+        int nth,
+        void * userdata) {
+    GGML_UNUSED(nth);
+    if (ith != 0) {
+        return;
+    }
+    auto * data = static_cast<llama_moe_slot_runtime::impl::map_userdata *>(userdata);
+    const int64_t t0 = now_ns();
+    data->runtime->process(data->layer, a, dst, b);
+    data->runtime->add_process_ns(now_ns() - t0);
+}
+
+void llama_moe_slot_runtime::map_custom_lookahead_only(
+        ggml_tensor * dst,
+        const ggml_tensor * pred,
+        int ith,
+        int nth,
+        void * userdata) {
+    GGML_UNUSED(nth);
+    if (ith != 0) {
+        return;
+    }
+    auto * data = static_cast<llama_moe_slot_runtime::impl::map_userdata *>(userdata);
+    auto * p = data->runtime->pimpl.get();
+    const int target = data->layer; // userdata of the *target* layer
+    std::vector<int32_t> ids;
+    p->read_i32_ids(pred, ids);
+    p->write_i32_ids(dst, ids);
+    if (!p->lookahead.enabled) {
+        return;
+    }
+    // First window-mode process() of a phase clears every layer's mapping and republishes
+    // nothing yet; arming before that would let the worker write into a slot that is cleared
+    // under a different expert. Skip until the first decode layer has switched the phase.
+    if (p->decode_window > 0 && !p->was_window) {
+        return;
+    }
+    p->arm_lookahead(target, ids);
+}
+
 llama_moe_slot_runtime::llama_moe_slot_runtime(const llama_model & model) :
     pimpl(std::make_unique<impl>(model)) {
     for (auto & item : pimpl->userdata) {
@@ -1056,6 +1455,25 @@ int llama_moe_slot_runtime::window_max_rows() const {
     return pimpl->window_max_rows;
 }
 
+bool llama_moe_slot_runtime::lookahead_prefetch_enabled() const {
+    return pimpl->lookahead.enabled;
+}
+
+int llama_moe_slot_runtime::lookahead_prefetch_depth() const {
+    return pimpl->lookahead.enabled ? (int) pimpl->lookahead.depth : 0;
+}
+
+void llama_moe_slot_runtime::set_lookahead_pred(ggml_tensor * pred_ids) {
+    pimpl->lookahead_pending = pred_ids;
+}
+
+ggml_tensor * llama_moe_slot_runtime::build_lookahead_only(ggml_context * ctx, ggml_tensor * pred, int target_layer) {
+    if (!pred || !uses_layer(target_layer) || !pimpl->lookahead.enabled) {
+        return nullptr;
+    }
+    return ggml_map_custom1(ctx, pred, map_custom_lookahead_only, 1, &pimpl->userdata[(size_t) target_layer]);
+}
+
 ggml_tensor * llama_moe_slot_runtime::build_slot_ids_tensor(
         ggml_context * ctx,
         ggml_tensor * expert_ids,
@@ -1063,13 +1481,19 @@ ggml_tensor * llama_moe_slot_runtime::build_slot_ids_tensor(
     if (!uses_layer(layer)) {
         return expert_ids;
     }
+    ggml_tensor * pred = pimpl->lookahead_pending;
+    pimpl->lookahead_pending = nullptr;
+    if (pimpl->lookahead.enabled && pred) {
+        return ggml_map_custom2(ctx, expert_ids, pred, map_custom_lookahead, 1, &pimpl->userdata[(size_t) layer]);
+    }
     return ggml_map_custom1(ctx, expert_ids, map_custom, 1, &pimpl->userdata[(size_t) layer]);
 }
 
 void llama_moe_slot_runtime::process(
         int layer,
         const ggml_tensor * expert_ids,
-        ggml_tensor * slot_ids) {
+        ggml_tensor * slot_ids,
+        const ggml_tensor * lookahead_pred) {
     impl & p = *pimpl;
     if (!uses_layer(layer) ||
         expert_ids->type != GGML_TYPE_I32 ||
@@ -1236,6 +1660,18 @@ void llama_moe_slot_runtime::process(
         const int64_t t0 = now_ns();
         p.write_i32_ids(slot_ids, slots);
         p.writeids_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+    }
+
+    // Arm lookahead prefetch for the NEXT MoE layer. The prediction tensor (the next layer's
+    // router top-K over this layer's normed hidden state) rides on this CPU op as the second
+    // input of map_custom2. Reads for the predicted experts happen in the worker while the
+    // GPU computes this layer, and land in the next layer's own `.dec` window.
+    if (p.lookahead.enabled && n_tokens_ub == 1 && lookahead_pred != nullptr) {
+        std::vector<int32_t> pred;
+        const int64_t t0 = now_ns();
+        p.read_i32_ids(lookahead_pred, pred);
+        p.readids_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+        p.arm_lookahead(layer + 1, pred);
     }
 
     const int n_tokens = (int) expert_ids->ne[1];

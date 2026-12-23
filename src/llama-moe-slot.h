@@ -27,8 +27,10 @@ public:
     // installs the missing experts before the matmul runs.
     ggml_tensor * build_slot_ids_tensor(ggml_context * ctx, ggml_tensor * expert_ids, int layer);
 
-    // Called by the custom op during graph execution.
-    void process(int layer, const ggml_tensor * expert_ids, ggml_tensor * slot_ids);
+    // Called by the custom op during graph execution. `lookahead_pred` is the next layer's
+    // predicted expert ids carried by map_custom2 (nullptr for the plain map_custom op).
+    void process(int layer, const ggml_tensor * expert_ids, ggml_tensor * slot_ids,
+                 const ggml_tensor * lookahead_pred = nullptr);
 
     // Accumulate the time spent in process() (inside the custom op).
     void add_process_ns(int64_t ns);
@@ -39,8 +41,23 @@ public:
     // The graph phase (moe_decode_phase) and the runtime window_mode use this same value.
     int window_max_rows() const;
 
+    // Next-layer lookahead prefetch (decode only, requires the decode window).
+    bool lookahead_prefetch_enabled() const;
+    // 0 = off; 1..16 = predicted experts per layer (same value as the `.dec` width K).
+    int lookahead_prefetch_depth() const;
+    // The model graph hands the next layer's predicted expert ids here right before the
+    // current layer's build_moe_ffn. build_slot_ids_tensor consumes it (map_custom2).
+    void set_lookahead_pred(ggml_tensor * pred_ids);
+    // For a layer without routed experts (a leading dense layer) whose next layer has them:
+    // a CPU op that hands `pred` (the next layer's predicted ids) to lookahead prefetch.
+    ggml_tensor * build_lookahead_only(ggml_context * ctx, ggml_tensor * pred, int target_layer);
+
 private:
     static void map_custom(ggml_tensor * dst, const ggml_tensor * src, int ith, int nth, void * userdata);
+    static void map_custom_lookahead(ggml_tensor * dst, const ggml_tensor * a, const ggml_tensor * b,
+                                     int ith, int nth, void * userdata);
+    static void map_custom_lookahead_only(ggml_tensor * dst, const ggml_tensor * pred,
+                                          int ith, int nth, void * userdata);
 
     class impl;
     std::unique_ptr<impl> pimpl;
