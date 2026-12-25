@@ -26,6 +26,12 @@
 #include <vector>
 
 #ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <malloc.h>
 #include <fcntl.h>
 #include <io.h>
 // readv_span() only reads from the first iovec on Windows; define the type so the
@@ -634,9 +640,22 @@ public:
     uint64_t n_decode_step = 0;
     ubatch_acc cur;
 
-    std::unordered_map<std::string, int> fds;
+    struct moe_file {
+#ifdef _WIN32
+        // both handles are opened with FILE_FLAG_OVERLAPPED: positional reads do not share a
+        // file pointer, so the reader pool threads need no lock around a seek+read pair.
+        // buffered: page cache (used for decode when the phase policy allows it)
+        HANDLE buffered = INVALID_HANDLE_VALUE;
+        // direct: FILE_FLAG_NO_BUFFERING overlap (used for prefill streaming to keep the page
+        // cache clean); offset, size and buffer must be aligned to direct_align
+        HANDLE direct = INVALID_HANDLE_VALUE;
+        size_t direct_align = 0;
+#else
+        int handle = -1;
+#endif
+    };
+    std::unordered_map<std::string, moe_file> fds;
     std::mutex fd_mutex;
-    std::mutex io_mutex;
 
     explicit impl(const llama_model & model) :
         model(model),
@@ -724,7 +743,13 @@ public:
                 nocache_mode() < 0 ? "auto (prefill bypass, decode page cache)" :
                 (nocache_mode() == 0 ? "page cache" : "bypass (F_NOCACHE=1)"));
 #else
+#ifdef _WIN32
+        moe_log("experts page cache policy: %s (overlapped reads)",
+                win_direct_env() < 0 ? "auto (prefill direct I/O, decode page cache)" :
+                (win_direct_env() != 0 ? "bypass (direct I/O, FILE_FLAG_NO_BUFFERING)" : "page cache (buffered)"));
+#else
         moe_log("experts page cache policy: page cache (F_NOCACHE is not available on this platform)");
+#endif
 #endif
         resolve_decode_window();
 
@@ -828,9 +853,14 @@ public:
         log_io("final");
         for (const auto & item : fds) {
 #ifdef _WIN32
-            _close(item.second);
+            if (item.second.buffered != INVALID_HANDLE_VALUE) {
+                CloseHandle(item.second.buffered);
+            }
+            if (item.second.direct != INVALID_HANDLE_VALUE) {
+                CloseHandle(item.second.direct);
+            }
 #else
-            close(item.second);
+            close(item.second.handle);
 #endif
         }
     }
@@ -1372,37 +1402,212 @@ public:
 #endif
     }
 
-    int fd_for(const std::string & path) {
+#ifdef _WIN32
+    // Phase policy for the packed expert file on Windows, mirroring the macOS F_NOCACHE
+    // auto policy:
+    //   LLAMA_MOE_DIRECT_IO unset / "auto" -> direct I/O for prefill, page cache for decode
+    //   "1"                                -> direct I/O (FILE_FLAG_NO_BUFFERING) always
+    //   "0"                                -> buffered overlapped reads always
+    // LLAMA_MOE_F_NOCACHE (the macOS switch) is honoured as a fallback when
+    // LLAMA_MOE_DIRECT_IO is not set. Direct I/O reads land in a sector-aligned staging
+    // buffer before being copied into the slot tensors; buffered reads go straight into the
+    // slot tensors through the page cache.
+    static int win_direct_env() {
+        static const int m = [] {
+            const char * e = std::getenv("LLAMA_MOE_DIRECT_IO");
+            if (!e || !*e) {
+                e = std::getenv("LLAMA_MOE_F_NOCACHE");
+            }
+            if (!e || !*e || std::strcmp(e, "auto") == 0) {
+                return -1;
+            }
+            return std::strcmp(e, "0") == 0 ? 0 : 1;
+        }();
+        return m;
+    }
+#endif
+
+    moe_file fd_for(const std::string & path) {
         std::lock_guard<std::mutex> lock(fd_mutex);
         const auto found = fds.find(path);
         if (found != fds.end()) {
             return found->second;
         }
+        moe_file file;
 #ifdef _WIN32
-        const int fd = _open(path.c_str(), _O_RDONLY | _O_BINARY);
+        // UTF-8 -> UTF-16 and CreateFileW with FILE_FLAG_OVERLAPPED: every read passes its
+        // offset in OVERLAPPED, so the reader pool threads never share a file pointer and
+        // do not need a global I/O lock.
+        const int wlen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+        if (wlen <= 0) {
+            throw std::runtime_error(format("failed to convert MoE experts path '%s' to UTF-16", path.c_str()));
+        }
+        std::wstring wpath((size_t) wlen, L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &wpath[0], wlen);
+        auto open_handle = [&](DWORD extra_flags) {
+            return CreateFileW(wpath.c_str(), GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | extra_flags, nullptr);
+        };
+        file.buffered = open_handle(0);
+        if (file.buffered == INVALID_HANDLE_VALUE) {
+            throw std::runtime_error(format("failed to open MoE experts file '%s': win32 error %lu",
+                    path.c_str(), (unsigned long) GetLastError()));
+        }
+        file.direct = INVALID_HANDLE_VALUE;
+        file.direct_align = 0;
+        if (win_direct_env() != 0) {
+            file.direct = open_handle(FILE_FLAG_NO_BUFFERING);
+            if (file.direct == INVALID_HANDLE_VALUE) {
+                moe_log("direct I/O open failed for '%s' (win32 error %lu); falling back to buffered overlapped reads",
+                        path.c_str(), (unsigned long) GetLastError());
+            } else {
+                // 4096 satisfies any volume sector size <= 4 KiB; refine with the storage geometry
+                // when the system reports it (as llama-mmap.cpp does for its direct I/O handle)
+                size_t align = 4096;
+#if defined(NTDDI_VERSION) && defined(NTDDI_WIN8) && (NTDDI_VERSION >= NTDDI_WIN8)
+                FILE_STORAGE_INFO info{};
+                if (GetFileInformationByHandleEx(file.direct, FileStorageInfo, &info, (DWORD) sizeof(info))) {
+                    const size_t sectors[] = {
+                        (size_t) info.LogicalBytesPerSector,
+                        (size_t) info.PhysicalBytesPerSectorForAtomicity,
+                        (size_t) info.PhysicalBytesPerSectorForPerformance,
+                        (size_t) info.FileSystemEffectivePhysicalBytesPerSectorForAtomicity,
+                    };
+                    size_t a = 1;
+                    for (size_t s : sectors) {
+                        if (s > a) {
+                            a = s;
+                        }
+                    }
+                    if (a > 1 && (a & (a - 1)) == 0 && a <= (1u << 20)) {
+                        align = a;
+                    }
+                }
+#endif
+                file.direct_align = align;
+            }
+        }
 #else
-        const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        file.handle = open(path.c_str(), O_RDONLY | O_CLOEXEC);
 #ifdef F_NOCACHE
-        if (experts_nocache_desired() && fcntl(fd, F_NOCACHE, 1) != 0) {
+        if (experts_nocache_desired() && fcntl(file.handle, F_NOCACHE, 1) != 0) {
             moe_log("F_NOCACHE set failed: %s", std::strerror(errno));
         }
 #endif
-#endif
-        if (fd < 0) {
+        if (file.handle < 0) {
             throw std::runtime_error(format("failed to open MoE experts file '%s': %s", path.c_str(), std::strerror(errno)));
         }
-        fds.emplace(path, fd);
-        return fd;
+#endif
+        fds.emplace(path, file);
+        return file;
     }
 
+#ifdef _WIN32
+    // one overlapped read at a file offset; the handle is opened with FILE_FLAG_OVERLAPPED.
+    // Returns the number of bytes read (short only at EOF for buffered reads; the direct path
+    // treats a short read as an error).
+    static size_t win_read_at(HANDLE h, uint64_t file_offs, void * dst, size_t len, size_t report_offset) {
+        // one reusable auto-reset event per reader thread: every call waits for its own
+        // operation before returning, so the event is never shared between two in-flight reads
+        struct thread_event {
+            HANDLE h = nullptr;
+            ~thread_event() {
+                if (h != nullptr) {
+                    CloseHandle(h);
+                }
+            }
+        };
+        static thread_local thread_event ev;
+        if (ev.h == nullptr) {
+            ev.h = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (ev.h == nullptr) {
+                throw std::runtime_error(format("failed to create MoE I/O event (win32 error %lu)",
+                        (unsigned long) GetLastError()));
+            }
+        }
+        OVERLAPPED ov = {};
+        ov.Offset     = (DWORD) file_offs;
+        ov.OffsetHigh = (DWORD) (file_offs >> 32);
+        ov.hEvent     = ev.h;
+        DWORD n = 0;
+        BOOL ok = ReadFile(h, dst, (DWORD) len, nullptr, &ov);
+        DWORD err = ok ? 0 : GetLastError();
+        if (ok || err == ERROR_IO_PENDING) {
+            ok = GetOverlappedResult(h, &ov, &n, TRUE);
+            err = ok ? 0 : GetLastError();
+        }
+        if (!ok) {
+            throw std::runtime_error(format(
+                "failed to read MoE experts at offset %zu (win32 error %lu)",
+                report_offset, (unsigned long) err));
+        }
+        return (size_t) n;
+    }
+
+    // Unbuffered read: FILE_FLAG_NO_BUFFERING requires sector-aligned file offset, transfer
+    // size and destination buffer, while the expert spans and slot tensors are only 32-byte
+    // aligned. Read the aligned superset into a per-thread aligned staging buffer in one call,
+    // then copy each iovec segment into its slot.
+    static void readv_span_direct(HANDLE h, size_t align, size_t offset, const struct iovec * iov, int niov) {
+        size_t total = 0;
+        for (int i = 0; i < niov; ++i) {
+            total += iov[i].iov_len;
+        }
+        const size_t a_start = offset & ~(align - 1);
+        const size_t a_end   = (offset + total + align - 1) & ~(align - 1);
+        const size_t a_len   = a_end - a_start;
+        struct aligned_stage {
+            uint8_t * ptr = nullptr;
+            size_t cap = 0;
+            ~aligned_stage() {
+                if (ptr) {
+                    _aligned_free(ptr);
+                }
+            }
+        };
+        static thread_local aligned_stage stage;
+        if (a_len > stage.cap) {
+            _aligned_free(stage.ptr);
+            stage.ptr = (uint8_t *) _aligned_malloc(a_len, align);
+            stage.cap = stage.ptr ? a_len : 0;
+            if (!stage.ptr) {
+                throw std::runtime_error("failed to allocate aligned MoE I/O staging buffer");
+            }
+        }
+        size_t done = 0;
+        while (done < a_len) {
+            const size_t chunk = std::min<size_t>(a_len - done, (size_t) 0x40000000u);
+            const size_t got = win_read_at(h, (uint64_t) (a_start + done), stage.ptr + done, chunk, offset);
+            if (got != chunk) {
+                throw std::runtime_error(format(
+                    "failed to read MoE experts at offset %zu: short direct read (%zu of %zu bytes)",
+                    offset, got, chunk));
+            }
+            done += chunk;
+        }
+        size_t pos = offset - a_start;
+        for (int i = 0; i < niov; ++i) {
+            std::memcpy(iov[i].iov_base, stage.ptr + pos, iov[i].iov_len);
+            pos += iov[i].iov_len;
+        }
+    }
+#endif
+
     // read one contiguous file span into several disjoint buffers, adjusting the iovecs on partial reads
-    void readv_span(int fd, size_t offset, struct iovec * iov, int niov) {
+    void readv_span(const moe_file & file, size_t offset, struct iovec * iov, int niov, bool want_direct = false) {
         size_t total = 0;
         for (int i = 0; i < niov; ++i) {
             total += iov[i].iov_len;
         }
         io_bytes_all.fetch_add(total, std::memory_order_relaxed);
         io_calls_all.fetch_add(1, std::memory_order_relaxed);
+#ifdef _WIN32
+        if (want_direct && file.direct_align > 0) {
+            readv_span_direct(file.direct, file.direct_align, offset, iov, niov);
+            return;
+        }
+#endif
         size_t done = 0;
         while (done < total) {
             struct iovec cur[8];
@@ -1420,15 +1625,12 @@ public:
             }
             int64_t result = 0;
 #ifdef _WIN32
-            {
-                std::lock_guard<std::mutex> lock(io_mutex);
-                if (_lseeki64(fd, (int64_t) (offset + done), SEEK_SET) < 0) {
-                    throw std::runtime_error("failed to seek MoE experts");
-                }
-                result = _read(fd, cur[0].iov_base, (unsigned int) cur[0].iov_len);
-            }
+            // OVERLAPPED ReadFile with an explicit offset on a FILE_FLAG_OVERLAPPED handle:
+            // concurrent reader threads can have multiple reads in flight without a shared
+            // file pointer (replaces the old _lseeki64 + _read under a global mutex).
+            result = (int64_t) win_read_at(file.buffered, (uint64_t) (offset + done), cur[0].iov_base, cur[0].iov_len, offset + done);
 #else
-            result = preadv(fd, cur, cn, (off_t) (offset + done));
+            result = preadv(file.handle, cur, cn, (off_t) (offset + done));
 #endif
             if (result < 0 && errno == EINTR) {
                 continue;
@@ -1465,11 +1667,18 @@ public:
             iov[i].iov_len  = b.entry->bytes_per_expert;
             nbytes += b.entry->bytes_per_expert;
         }
-        const int fd = fd_for(path);
+        const moe_file fd = fd_for(path);
         const size_t offset = base + (size_t) expert * stride;
 
         const int64_t t0 = now_ns();
-        readv_span(fd, offset, iov, n);
+#ifdef _WIN32
+        // auto: prefill streams through direct I/O, decode reads through the page cache
+        const int dirmode = win_direct_env();
+        const bool want_direct = dirmode != 0 && (dirmode > 0 || !window_mode);
+#else
+        const bool want_direct = false;
+#endif
+        readv_span(fd, offset, iov, n, want_direct);
         const int64_t dt = now_ns() - t0;
         stats.pread_ns.fetch_add(dt, std::memory_order_relaxed);
         stats.n_bytes.fetch_add(nbytes, std::memory_order_relaxed);
