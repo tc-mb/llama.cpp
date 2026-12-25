@@ -3226,6 +3226,34 @@ ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void) {
     return &ggml_backend_cpu_buffer_type;
 }
 
+static const char * ggml_backend_cpu_buffer_type_alloc_only_get_name(ggml_backend_buffer_type_t buft) {
+    return "CPU (alloc-only)";
+
+    GGML_UNUSED(buft);
+}
+
+// Same allocator as the regular CPU buffer type, but a distinct buffer type: tensors placed on
+// it are allocated normally instead of being wrapped into the mmap'ed region of the model file.
+// Used for MoE expert slot tensors, whose content is written by the slot runtime at run time.
+ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type_alloc_only(void) {
+    static struct ggml_backend_buffer_type ggml_backend_cpu_buffer_type_alloc_only = {
+        /* .iface   = */ {
+            /* .get_name            = */ ggml_backend_cpu_buffer_type_alloc_only_get_name,
+            /* .alloc_buffer        = */ ggml_backend_cpu_buffer_type_alloc_buffer,
+            /* .alloc_buffer_n      = */ NULL,
+            /* .get_alignment       = */ ggml_backend_cpu_buffer_type_get_alignment,
+            /* .get_max_size        = */ NULL, // defaults to SIZE_MAX
+            /* .get_alloc_size      = */ NULL, // defaults to ggml_nbytes
+            /* .get_alloc_size_n    = */ NULL,
+            /* .is_host             = */ ggml_backend_cpu_buffer_type_is_host,
+        },
+        /* .device  = */ NULL,
+        /* .context = */ NULL,
+    };
+
+    return &ggml_backend_cpu_buffer_type_alloc_only;
+}
+
 static const char * ggml_backend_cpu_buffer_from_ptr_type_get_name(ggml_backend_buffer_type_t buft) {
     return "CPU_Mapped";
 

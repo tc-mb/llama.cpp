@@ -757,7 +757,21 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
     GGML_UNUSED(reg);
 }
 
+// Buffer type for tensors allocated outside the mmap'ed model file region (LES MoE expert
+// slots). Distinct from the default CPU buffer type so the loader does not wrap it into the
+// file mapping.
+static ggml_backend_buffer_type_t ggml_backend_cpu_reg_buffer_type_alloc_only(size_t device) {
+    if (device != 0) {
+        return nullptr;
+    }
+    return ggml_backend_cpu_buffer_type_alloc_only();
+}
+
 static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (strcmp(name, "ggml_backend_dev_buffer_type_alloc_only") == 0) {
+        ggml_backend_buffer_type_t (*fct)(size_t) = ggml_backend_cpu_reg_buffer_type_alloc_only;
+        return (void *)fct;
+    }
     if (strcmp(name, "ggml_backend_set_n_threads") == 0) {
         ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
         return (void *)fct;

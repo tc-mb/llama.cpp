@@ -2095,6 +2095,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         throw std::runtime_error(format("%s: no CPU backend found", __func__));
     }
 
+    // the CPU device is not in `devices` (that list only holds GPU devices), register its
+    // alloc-only buffer type as well so slot tensors can be placed on the CPU
+    if (pimpl->alloc_only_buft.find(cpu_dev) == pimpl->alloc_only_buft.end()) {
+        if (ggml_backend_buffer_type_t buft = make_alloc_only_buft(cpu_dev)) {
+            pimpl->alloc_only_buft.emplace(cpu_dev, buft);
+        }
+    }
+
     // calculate the split points
     bool all_zero = tensor_split == nullptr || std::all_of(tensor_split, tensor_split + n_devices(), [](float x) { return x == 0.0f; });
     std::vector<float> splits(n_devices());
@@ -4191,13 +4199,10 @@ ggml_tensor * llama_model_base::create_tensor_own_alloc(llama_model_loader & ml,
     // written by the slot runtime). Put it on the alloc-only buffer type of the layer's
     // device: it is not the device default, so load_tensors() does not wrap it into the
     // mmap'ed region of the model file.
-    const buft_list_t * buft_list_layer = nullptr;
+    ggml_backend_dev_t dev = nullptr;
     if (tn.bid != -1) {
-        buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
+        dev = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).dev : pimpl->dev_output.dev;
     }
-    ggml_backend_dev_t dev = (buft_list_layer && !buft_list_layer->empty())
-        ? ggml_backend_buft_get_device(buft_list_layer->front().second)
-        : nullptr;
 
     const auto it = dev ? pimpl->alloc_only_buft.find(dev) : pimpl->alloc_only_buft.end();
     if (it == pimpl->alloc_only_buft.end()) {
@@ -4221,13 +4226,10 @@ ggml_tensor * llama_model_base::create_expert_tensor_from_manifest(llama_model_l
     // A routed expert tensor that is absent from the GGUF (the LES packed layout keeps the
     // expert bytes in the per-layer carrier): synthesize it from the layout entry's type and
     // put it on the alloc-only buffer type, so the slot runtime can write the experts into it.
-    const buft_list_t * buft_list_layer = nullptr;
+    ggml_backend_dev_t dev = nullptr;
     if (tn.bid != -1) {
-        buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
+        dev = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).dev : pimpl->dev_output.dev;
     }
-    ggml_backend_dev_t dev = (buft_list_layer && !buft_list_layer->empty())
-        ? ggml_backend_buft_get_device(buft_list_layer->front().second)
-        : nullptr;
 
     const auto it = dev ? pimpl->alloc_only_buft.find(dev) : pimpl->alloc_only_buft.end();
     if (it == pimpl->alloc_only_buft.end()) {

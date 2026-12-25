@@ -14,6 +14,12 @@ extern "C" {
     // Backend buffer type
     //
 
+    // CPU buffer type for tensors that are allocated on their own instead of being wrapped into
+    // the mmap'ed model file region (LES MoE expert slots). It is a distinct buffer type from
+    // ggml_backend_cpu_buffer_type() with the same allocator, so the loader's is_default_buft
+    // check does not map it.
+    GGML_API ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type_alloc_only(void);
+
     struct ggml_backend_buffer_type_i {
         const char *          (*get_name)        (ggml_backend_buffer_type_t buft);
         // allocate a buffer of this type
