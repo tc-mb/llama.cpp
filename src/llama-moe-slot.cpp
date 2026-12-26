@@ -265,14 +265,11 @@ void moe_log(const char * fmt, ...) {
 // The model graph computes the next MoE layer's top-K expert ids from the current hidden
 // state (the next layer's router applied to this layer's normed hidden state) and attaches
 // them to this layer's slot-mapping CPU op. After this layer has delivered its own experts
-// to the GPU, the predictor's ids are handed to a worker that reads those experts into the
-// NEXT layer's decode window while the GPU is still busy with this layer.
+// to the GPU, the worker can continue filling the next layer's decode window.
 //
 // The worker claims a slot in the target layer's window under that layer's mutex
 // (kSlotPending), reads outside the lock, and publishes under the lock. It never waits for
-// the main thread and the main thread never waits for it: a prediction that has not been
-// published by the time the target layer runs is simply a miss and is read on the critical
-// path as usual.
+// the main thread to finish a layer. The main path can wait briefly for pending reads.
 struct lookahead_expert_prefetch {
     static constexpr int32_t kMaxDepth = 16;
 
@@ -673,6 +670,7 @@ public:
     std::vector<int32_t> scratch_slots;
     std::vector<int32_t> scratch_request_index;
     std::vector<int32_t> scratch_pred;
+    std::vector<size_t> scratch_deferred;
     std::vector<uint8_t> scratch_keep;
     // per-layer predicted expert ids (handed over by the previous layer's CPU op); used by
     // the eviction protection of the target layer
@@ -2407,7 +2405,24 @@ void llama_moe_slot_runtime::process(
     if (separate_prefill) {
         free_for_next = p.map_prefill(layer, n_rows, predict_prefill, experts, request_index, slots, pending);
     }
-    for (size_t pos = 0; !separate_prefill && pos < count; ++pos) {
+    // A layer may need both uncached experts and reads the worker has already started.
+    // Install the former before waiting on the latter. Retain the original top-k order
+    // in slots, including when a failed or timed-out prefetch needs a second wave.
+    auto & deferred = p.scratch_deferred;
+    deferred.clear();
+    impl::install_timing early;
+    for (size_t i = 0; !separate_prefill && i < count + deferred.size(); ++i) {
+        if (i == count && !pending.empty()) {
+            // active_layer was set under this mutex. The worker cannot claim any more
+            // slots for this layer, but it can publish its own disjoint pending slots.
+            lock.unlock();
+            const int64_t start = now_ns();
+            early = p.install_pending(state, pending, window_mode);
+            p.install_ns.fetch_add(now_ns() - start, std::memory_order_relaxed);
+            lock.lock();
+            pending.clear();
+        }
+        const size_t pos = i < count ? i : deferred[i - count];
         const int32_t expert = experts[pos];
         if (state.expert_to_slot[(size_t) expert] >= 0) {
             const int32_t hit_slot = state.expert_to_slot[(size_t) expert];
@@ -2423,16 +2438,14 @@ void llama_moe_slot_runtime::process(
         // (claimed slot, kSlotPending): wait briefly for its publish instead of reading the
         // same bytes again on the critical path. On timeout fall back to the normal install.
         if (window_mode && p.lookahead.enabled && state.expert_pending_slot[(size_t) expert] >= 0) {
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(3000);
-            bool done = false;
-            lock.unlock();
-            {
-                std::unique_lock<std::mutex> lk(state.mutex);
-                done = state.pend_cv.wait_until(lk, deadline, [&] {
-                    return state.expert_pending_slot[(size_t) expert] < 0;
-                });
+            if (n_tokens_ub == 1 && i < count) {
+                deferred.push_back(pos);
+                continue;
             }
-            lock.lock();
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(3000);
+            const bool done = state.pend_cv.wait_until(lock, deadline, [&] {
+                return state.expert_pending_slot[(size_t) expert] < 0;
+            });
             if (state.expert_to_slot[(size_t) expert] >= 0) {
                 const int32_t hit_slot = state.expert_to_slot[(size_t) expert];
                 slots[pos] = hit_slot;
@@ -2549,17 +2562,17 @@ void llama_moe_slot_runtime::process(
 
     p.cur.n_layers++;
     p.cur.unique_sum += n_unique;
-    p.cur.miss_sum += timing.n;
+    p.cur.miss_sum += early.n + timing.n;
     p.cur.win_sum += timing.n_win;
     if (n_rows > 1) {
         p.pf_unique += (uint64_t) n_unique;
         p.pf_disk += (uint64_t) timing.n;
         p.pf_win += (uint64_t) timing.n_win;
     }
-    p.cur.n_th = std::max(p.cur.n_th, timing.n_th);
-    p.cur.wall_ns += timing.wall_ns;
-    p.cur.pread_sum_ns += timing.pread_sum_ns;
-    p.cur.bytes += timing.bytes;
+    p.cur.n_th = std::max({ p.cur.n_th, early.n_th, timing.n_th });
+    p.cur.wall_ns += early.wall_ns + timing.wall_ns;
+    p.cur.pread_sum_ns += early.pread_sum_ns + timing.pread_sum_ns;
+    p.cur.bytes += early.bytes + timing.bytes;
     if (layer == p.last_moe_layer) {
         p.flush_ubatch();
     }
