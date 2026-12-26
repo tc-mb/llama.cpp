@@ -1,0 +1,72 @@
+diff --git a/src/llama-moe-slot.cpp b/src/llama-moe-slot.cpp
+index f5c248793..961a75a33 100644
+--- a/src/llama-moe-slot.cpp
++++ b/src/llama-moe-slot.cpp
+@@ -321,6 +321,7 @@ struct lookahead_expert_prefetch {
+     std::atomic<uint64_t> n_evict_saved{0};    // main-path evictions that avoided a keep[] expert
+     std::atomic<uint64_t> n_evict_forced{0};   // main-path evictions forced to drop a keep[] expert
+     std::atomic<uint64_t> n_pred_stale{0};     // prefetch items skipped: target layer already runs
++    uint64_t n_trim = 0;
+     std::atomic<uint64_t> n_pf_used{0};        // main-path hits on slots that a prefetch published
+     std::atomic<uint64_t> n_miss_pred{0};      // main-path reads of experts the prediction covered
+     std::atomic<uint64_t> n_miss_unpred{0};    // main-path reads of experts the prediction missed
+@@ -423,6 +424,17 @@ struct lookahead_expert_prefetch {
+         if (job_pending || job_running) {
+             if (!queued) {
+                 // keep one queued job so a busy worker does not drop this prediction
++                // Only trim low ranks when this job has to queue.
++                static const bool trim = moe_env_on("LES_TRIM_BUSY", false);
++                if (trim && keep.size() == 8) {
++                    while (n > 0 && (list[n-1] == keep[7] || list[n-1] == keep[6])) {
++                        --n;
++                        ++n_trim;
++                    }
++                    if (n == 0) {
++                        return;
++                    }
++                }
+                 q_layer = layer_next;
+                 q_n = n;
+                 for (int k = 0; k < kMaxDepth; ++k) {
+@@ -874,6 +886,8 @@ public:
+             flush_ubatch();
+         }
+         lookahead.report();
++        moe_log("screen: trimmed=%llu cold_insert=%d next_norm=%d no_cont=%d", (unsigned long long) lookahead.n_trim,
++                moe_env_on("LES_COLD_INSERT", false), moe_env_on("LES_NEXT_NORM", false), moe_env_on("LES_NO_CONT", false));
+         if (!bank_resident.empty()) {
+             moe_log("decode-bank-l0: hits=%llu loads=%llu", (unsigned long long) bank_hits, (unsigned long long) bank_loads);
+         }
+@@ -1318,7 +1332,8 @@ public:
+         }
+         st.slot_to_expert[(size_t) slot] = expert;
+         st.expert_to_slot[(size_t) expert] = slot;
+-        st.slot_age[(size_t) slot] = ++st.age;
++        static const bool cold_insert = moe_env_on("LES_COLD_INSERT", false);
++        st.slot_age[(size_t) slot] = cold_insert ? 0 : ++st.age;
+         if ((size_t) slot < st.prefetched.size()) {
+             st.prefetched[(size_t) slot] = 1;
+         }
+diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
+index f801d1ada..6ebf6a870 100644
+--- a/src/models/qwen35moe.cpp
++++ b/src/models/qwen35moe.cpp
+@@ -437,9 +437,16 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
+         // below is unchanged.
+         ggml_tensor * lookahead_next = nullptr;
+         if (prediction_gate > 0 && il + 1 < n_layer && moe_slots->uses_layer(il + 1)) {
+-            ggml_tensor * logits = build_lora_mm(model.layers[il + 1].ffn_gate_inp, attn_post_norm);
++            ggml_tensor * x = attn_post_norm;
++            if (ubatch.n_tokens == 1 && std::getenv("LES_NEXT_NORM")) {
++                x = build_norm(ffn_residual, model.layers[il + 1].attn_post_norm, nullptr, LLM_NORM_RMS, il);
++            }
++            ggml_tensor * logits = build_lora_mm(model.layers[il + 1].ffn_gate_inp, x);
+             cb(logits, "prefetch_router_logits", il);
+-            lookahead_next = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, logits, prediction_gate));
++            lookahead_next = ggml_argsort_top_k(ctx0, logits, prediction_gate);
++            if (ubatch.n_tokens != 1 || !std::getenv("LES_NO_CONT")) {
++                lookahead_next = ggml_cont(ctx0, lookahead_next);
++            }
+             cb(lookahead_next, "prefetch_topk", il);
+             ggml_build_forward_expand(gf, lookahead_next);
+         }

@@ -1,0 +1,15 @@
+diff --git a/src/llama-moe-slot.cpp b/src/llama-moe-slot.cpp
+index f5c248793..a3af4b98a 100644
+--- a/src/llama-moe-slot.cpp
++++ b/src/llama-moe-slot.cpp
+@@ -1318,7 +1318,9 @@ public:
+         }
+         st.slot_to_expert[(size_t) slot] = expert;
+         st.expert_to_slot[(size_t) expert] = slot;
+-        st.slot_age[(size_t) slot] = ++st.age;
++        // In a shared LRU, give a speculative entry priority only after real use.
++        // The current prediction and actual requests are protected independently.
++        st.slot_age[(size_t) slot] = prefetch_unified ? 0 : ++st.age;
+         if ((size_t) slot < st.prefetched.size()) {
+             st.prefetched[(size_t) slot] = 1;
+         }

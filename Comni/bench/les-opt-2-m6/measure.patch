@@ -1,0 +1,108 @@
+diff --git a/src/llama-moe-slot.cpp b/src/llama-moe-slot.cpp
+index 38a59a5b8..2b464f845 100644
+--- a/src/llama-moe-slot.cpp
++++ b/src/llama-moe-slot.cpp
+@@ -561,6 +561,10 @@ public:
+     };
+
+     struct layer_state {
++        int64_t elapsed = 0, wait = 0, mixed_wait = 0, disk = 0, mixed_disk = 0, opportunity = 0;
++        int rows = 0, mixed = 0, cold = 0, waits = 0, waiting_layers = 0, demand_layers = 0;
++        bool rank_missed[16] = {};
++        int present[16] = {}, correct[16] = {}, absent[16] = {}, useful[16] = {};
+         bool enabled = false;
+         bool pack_ok = false;
+         int32_t window_start = 0; // start slot of this layer's decode window (always 0: each layer has its own `.dec` view)
+@@ -865,6 +869,17 @@ public:
+             flush_ubatch();
+         }
+         lookahead.report();
++        for (size_t i = 0; i < layers.size(); ++i) {
++            auto & z = layers[i];
++            if (!z.rows) { continue; }
++            fprintf(stderr, "MEASURE layer=%zu n=%d mix=%d cold=%d waits=%d wait_layer=%d demand_layer=%d elapsed=%lld wait=%lld mixwait=%lld disk=%lld mixdisk=%lld possible=%lld", i,
++                    z.rows, z.mixed, z.cold, z.waits, z.waiting_layers, z.demand_layers, (long long) z.elapsed,
++                    (long long) z.wait, (long long) z.mixed_wait, (long long) z.disk, (long long) z.mixed_disk, (long long) z.opportunity);
++            for (int k=0;k<8;++k) {
++                fprintf(stderr, " seen%d=%d hit%d=%d need%d=%d used%d=%d", k, z.present[k], k, z.correct[k], k, z.absent[k], k, z.useful[k]);
++            }
++            fprintf(stderr,"\n");
++        }
+         if (promote_budget > 0 && promote_moved.load(std::memory_order_relaxed) > 0) {
+             moe_log("prefill-resident: moved=%llu bytes=%.1fMiB",
+                     (unsigned long long) promote_moved.load(std::memory_order_relaxed),
+@@ -1372,7 +1387,9 @@ public:
+         {
+             auto & tgt = layers[(size_t) target];
+             std::lock_guard<std::mutex> lk(tgt.mutex);
++            size_t rank = 0;
+             for (int32_t e : pred) {
++                layers[target-1].rank_missed[rank++] = tgt.expert_to_slot[e] < 0 && tgt.expert_pending_slot[e] < 0;
+                 if (e >= 0 && e < n_expert && tgt.expert_to_slot[(size_t) e] < 0 &&
+                         tgt.expert_pending_slot[(size_t) e] < 0) {
+                     need_read.push_back(e);
+@@ -2199,6 +2216,8 @@ void llama_moe_slot_runtime::process(
+         const ggml_tensor * expert_ids,
+         ggml_tensor * slot_ids,
+         const ggml_tensor * lookahead_pred) {
++    const int64_t probe_start = now_ns();
++    int64_t probe_wait = 0;
+     impl & p = *pimpl;
+     if (!uses_layer(layer) ||
+         expert_ids->type != GGML_TYPE_I32 ||
+@@ -2387,6 +2406,16 @@ void llama_moe_slot_runtime::process(
+                 pred.swap(slot);
+             }
+         }
++        if (n_tokens_ub == 1 && layer > p.first_moe_layer) {
++            for (size_t k = 0; k < pred.size() && k < 16; ++k) {
++                state.correct[k] += request_index[pred[k]] >= 0;
++                state.present[k]++;
++                if (p.layers[layer-1].rank_missed[k]) {
++                    state.absent[k]++;
++                    state.useful[k] += request_index[pred[k]] >= 0;
++                }
++            }
++        }
+         if (!pred.empty()) {
+             keep.assign((size_t) p.n_expert, 0);
+             for (int32_t e : pred) {
+@@ -2423,6 +2452,8 @@ void llama_moe_slot_runtime::process(
+         // (claimed slot, kSlotPending): wait briefly for its publish instead of reading the
+         // same bytes again on the critical path. On timeout fall back to the normal install.
+         if (window_mode && p.lookahead.enabled && state.expert_pending_slot[(size_t) expert] >= 0) {
++            const int64_t tw = now_ns();
++            ++state.waits;
+             const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(3000);
+             bool done = false;
+             lock.unlock();
+@@ -2433,6 +2464,7 @@ void llama_moe_slot_runtime::process(
+                 });
+             }
+             lock.lock();
++            probe_wait += now_ns() - tw;
+             if (state.expert_to_slot[(size_t) expert] >= 0) {
+                 const int32_t hit_slot = state.expert_to_slot[(size_t) expert];
+                 slots[pos] = hit_slot;
+@@ -2547,6 +2579,21 @@ void llama_moe_slot_runtime::process(
+         p.writeids_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+     }
+
++    if (n_tokens_ub == 1) {
++        state.rows++;
++        state.cold += timing.n;
++        state.wait += probe_wait;
++        state.disk += timing.wall_ns;
++        state.waiting_layers += probe_wait > 0;
++        state.demand_layers += timing.n > 0;
++        state.elapsed += now_ns() - probe_start;
++        if (probe_wait && timing.n) {
++            state.mixed++;
++            state.mixed_wait += probe_wait;
++            state.mixed_disk += timing.wall_ns;
++            state.opportunity += std::min(probe_wait, timing.wall_ns);
++        }
++    }
+     p.cur.n_layers++;
+     p.cur.unique_sum += n_unique;
+     p.cur.miss_sum += timing.n;
