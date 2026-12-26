@@ -113,6 +113,14 @@ public:
         return pool;
     }
 
+    // Second, independent pool for the lookahead prefetch worker. It must not share the main
+    // pool: the main thread holds a layer mutex while it installs pending experts through
+    // get(), and a lookahead helper blocking on that same layer mutex would deadlock it.
+    static LesIoPool & get_lookahead() {
+        static LesIoPool pool;
+        return pool;
+    }
+
     template <typename Fn>
     void run(int n, int n_th, Fn && fn) {
         if (n <= 0) {
@@ -296,17 +304,31 @@ struct lookahead_expert_prefetch {
     // the full prediction set of the target layer (including already resident experts); the
     // prefetch worker protects these from eviction when it claims a slot in the window
     std::vector<int32_t> job_keep;
+    // one queued job while the worker is busy (first come, first served: a newer prediction
+    // for a later layer is dropped while an earlier one is waiting)
+    bool queued = false;
+    int32_t q_layer = -1;
+    int32_t q_n = 0;
+    int32_t q_expert[kMaxDepth] = {};
+    std::vector<int32_t> q_keep;
     int32_t arm_layer = -1;
     int32_t arm_n = 0;
 
     std::atomic<uint64_t> n_armed{0};
-    std::atomic<uint64_t> n_arm_skipped{0};    // previous job still running -> dropped
+    std::atomic<uint64_t> n_arm_queued{0};     // accepted into the queue behind the running job
+    std::atomic<uint64_t> n_arm_skipped{0};    // queue full -> dropped
     std::atomic<uint64_t> n_pred_read{0};      // experts read by the worker
     std::atomic<uint64_t> n_pred_published{0}; // prefetched experts published into a window
     std::atomic<uint64_t> n_pred_cached{0};    // predictions skipped (already in the window)
     std::atomic<uint64_t> n_predict_only{0};   // arm calls with read_n == 0
     std::atomic<uint64_t> n_evict_saved{0};    // main-path evictions that avoided a keep[] expert
     std::atomic<uint64_t> n_evict_forced{0};   // main-path evictions forced to drop a keep[] expert
+    std::atomic<uint64_t> n_pred_stale{0};     // prefetch items skipped: target layer already runs
+    std::atomic<uint64_t> n_pf_used{0};        // main-path hits on slots that a prefetch published
+    std::atomic<uint64_t> n_miss_pred{0};      // main-path reads of experts the prediction covered
+    std::atomic<uint64_t> n_miss_unpred{0};    // main-path reads of experts the prediction missed
+    std::atomic<uint64_t> n_wait_hit{0};       // main path waited for an in-flight prefetch and got it
+    std::atomic<uint64_t> n_wait_timeout{0};   // main path waited for an in-flight prefetch, timed out
 
     void init(int32_t experts, int32_t last_moe, int32_t want_depth, read_expert_fn fn) {
         n_expert = experts;
@@ -354,7 +376,7 @@ struct lookahead_expert_prefetch {
             n_ev_saved == 0 && n_ev_forced == 0) {
             return;
         }
-        moe_log("lookahead-prefetch: armed=%llu skipped=%llu read=%llu published=%llu cached=%llu predict_only=%llu evict_saved=%llu evict_forced=%llu",
+        moe_log("lookahead-prefetch: armed=%llu skipped=%llu read=%llu published=%llu cached=%llu predict_only=%llu evict_saved=%llu evict_forced=%llu queued=%llu stale=%llu pf_used=%llu miss_pred=%llu miss_unpred=%llu wait_hit=%llu wait_to=%llu",
                 (unsigned long long) n_armed.load(std::memory_order_relaxed),
                 (unsigned long long) n_arm_skipped.load(std::memory_order_relaxed),
                 (unsigned long long) n_pred_read.load(std::memory_order_relaxed),
@@ -362,7 +384,14 @@ struct lookahead_expert_prefetch {
                 (unsigned long long) n_pred_cached.load(std::memory_order_relaxed),
                 (unsigned long long) n_predict_only.load(std::memory_order_relaxed),
                 (unsigned long long) n_evict_saved.load(std::memory_order_relaxed),
-                (unsigned long long) n_evict_forced.load(std::memory_order_relaxed));
+                (unsigned long long) n_evict_forced.load(std::memory_order_relaxed),
+                (unsigned long long) n_arm_queued.load(std::memory_order_relaxed),
+                (unsigned long long) n_pred_stale.load(std::memory_order_relaxed),
+                (unsigned long long) n_pf_used.load(std::memory_order_relaxed),
+                (unsigned long long) n_miss_pred.load(std::memory_order_relaxed),
+                (unsigned long long) n_miss_unpred.load(std::memory_order_relaxed),
+                (unsigned long long) n_wait_hit.load(std::memory_order_relaxed),
+                (unsigned long long) n_wait_timeout.load(std::memory_order_relaxed));
     }
 
     void arm(int32_t layer_next, const std::vector<int32_t> & candidates,
@@ -374,29 +403,46 @@ struct lookahead_expert_prefetch {
             n_predict_only.fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        // build the deduplicated candidate list outside the lock
+        int32_t list[kMaxDepth];
+        int32_t n = 0;
+        {
+            std::vector<uint8_t> seen((size_t) n_expert, 0);
+            for (int32_t e : candidates) {
+                if (n >= read_n) {
+                    break;
+                }
+                if (e < 0 || e >= n_expert || seen[(size_t) e]) {
+                    continue;
+                }
+                seen[(size_t) e] = 1;
+                list[n++] = e;
+            }
+        }
+        if (n <= 0) {
+            return;
+        }
         std::lock_guard<std::mutex> lk(mtx);
         if (job_pending || job_running) {
-            n_arm_skipped.fetch_add(1, std::memory_order_relaxed);
+            if (!queued) {
+                // keep one queued job so a busy worker does not drop this prediction
+                q_layer = layer_next;
+                q_n = n;
+                for (int k = 0; k < kMaxDepth; ++k) {
+                    q_expert[k] = k < n ? list[k] : -1;
+                }
+                q_keep = keep;
+                queued = true;
+                n_arm_queued.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                n_arm_skipped.fetch_add(1, std::memory_order_relaxed);
+            }
             return;
         }
         job_layer = layer_next;
-        job_n = 0;
-        std::vector<uint8_t> seen((size_t) n_expert, 0);
-        for (int32_t e : candidates) {
-            if (job_n >= read_n) {
-                break;
-            }
-            if (e < 0 || e >= n_expert || seen[(size_t) e]) {
-                continue;
-            }
-            seen[(size_t) e] = 1;
-            job_expert[job_n++] = e;
-        }
-        if (job_n <= 0) {
-            return;
-        }
-        for (int k = job_n; k < kMaxDepth; ++k) {
-            job_expert[k] = -1;
+        job_n = n;
+        for (int k = 0; k < kMaxDepth; ++k) {
+            job_expert[k] = k < n ? list[k] : -1;
         }
         job_keep = keep;
         job_pending = true;
@@ -412,9 +458,18 @@ struct lookahead_expert_prefetch {
             std::vector<int32_t> keep;
             {
                 std::unique_lock<std::mutex> lk(mtx);
-                cv_go.wait(lk, [this]() { return quit || job_pending; });
+                cv_go.wait(lk, [this]() { return quit || job_pending || queued; });
                 if (quit) {
                     return;
+                }
+                if (!job_pending && queued) {
+                    job_layer = q_layer;
+                    job_n = q_n;
+                    memcpy(job_expert, q_expert, sizeof(job_expert));
+                    job_keep = std::move(q_keep);
+                    q_keep.clear();
+                    queued = false;
+                    job_pending = true;
                 }
                 job_pending = false;
                 job_running = true;
@@ -439,32 +494,10 @@ struct lookahead_expert_prefetch {
                     ex[k] = -1;
                 }
             };
-            if (n_th == 1) {
-                for (int k = 0; k < n; ++k) {
-                    read_at(k);
-                }
-            } else {
-                // Do not run inside LesIoPool: the main thread holds a layer mutex while it
-                // calls into the pool, and a pool thread taking that same layer mutex for
-                // the target window would deadlock on the second layer.
-                std::atomic<int> next{0};
-                std::vector<std::thread> helpers;
-                helpers.reserve((size_t) n_th);
-                for (int t = 0; t < n_th; ++t) {
-                    helpers.emplace_back([&]() {
-                        for (;;) {
-                            const int k = next.fetch_add(1, std::memory_order_relaxed);
-                            if (k >= n) {
-                                break;
-                            }
-                            read_at(k);
-                        }
-                    });
-                }
-                for (auto & h : helpers) {
-                    h.join();
-                }
-            }
+            // The lookahead worker has its own persistent pool (get_lookahead): it must not
+            // run inside the main pool, whose tasks can block on a layer mutex that the main
+            // thread holds while it waits for the pool.
+            LesIoPool::get_lookahead().run(n, n_th, [&](int k) { read_at(k); });
             {
                 std::lock_guard<std::mutex> lk(mtx);
                 arm_layer = layer;
@@ -549,9 +582,15 @@ public:
         std::vector<size_t> dec_pack_order;
         std::vector<int32_t> slot_to_expert;
         std::vector<int32_t> expert_to_slot;
+        // slot of an expert whose lookahead prefetch read is in flight (kSlotPending), -1
+        // otherwise; lets the main path wait for the read instead of reading it again
+        std::vector<int32_t> expert_pending_slot;
+        std::condition_variable pend_cv;
         std::vector<uint64_t> slot_age;
         // 1 = this window slot holds a prefill writeback (kept across the prefill->decode switch)
         std::vector<uint8_t> promoted;
+        // 1 = this window slot was filled by the lookahead prefetch worker (diagnostic)
+        std::vector<uint8_t> prefetched;
         // prefill bindings and decode window bindings pack the families in the same order,
         // so a slot can be memcpy'd family-by-family between the two views
         bool same_window_pack = false;
@@ -625,6 +664,16 @@ public:
     // next-layer lookahead prediction / prefetch (decode only)
     lookahead_expert_prefetch lookahead;
     ggml_tensor * lookahead_pending = nullptr;
+    // layer the main path is currently processing (lets the prefetch worker skip stale
+    // targets whose layer already ran)
+    std::atomic<int32_t> active_layer{-1};
+    // reusable per-call scratch (process() runs on one thread at a time) to avoid per-layer
+    // heap allocations on the decode hot path
+    std::vector<int32_t> scratch_experts;
+    std::vector<int32_t> scratch_slots;
+    std::vector<int32_t> scratch_request_index;
+    std::vector<int32_t> scratch_pred;
+    std::vector<uint8_t> scratch_keep;
     // per-layer predicted expert ids (handed over by the previous layer's CPU op); used by
     // the eviction protection of the target layer
     std::vector<std::vector<int32_t>> predicted;
@@ -666,8 +715,10 @@ public:
             finalize_pack(state);
             state.slot_to_expert.assign((size_t) std::max(n_slots, 1), kSlotFree);
             state.expert_to_slot.assign((size_t) n_expert, kSlotFree);
+            state.expert_pending_slot.assign((size_t) n_expert, -1);
             state.slot_age.assign((size_t) std::max(n_slots, 1), 0);
             state.promoted.assign((size_t) std::max(n_slots, 1), 0);
+            state.prefetched.assign((size_t) std::max(n_slots, 1), 0);
             userdata[il] = { nullptr, (int) il };
             n_enabled++;
             if (first_moe_layer < 0) {
@@ -972,6 +1023,7 @@ public:
                 e = kSlotFree;
             }
         }
+        std::fill(st.prefetched.begin(), st.prefetched.end(), 0);
         std::fill(st.expert_to_slot.begin(), st.expert_to_slot.end(), kSlotFree);
         for (const auto & p : keep) {
             st.slot_to_expert[(size_t) p.second] = p.first;
@@ -1232,8 +1284,12 @@ public:
             st.expert_to_slot[(size_t) evicted] = kSlotFree;
         }
         st.slot_to_expert[(size_t) slot] = kSlotPending;
+        st.expert_pending_slot[(size_t) expert] = slot;
         if ((size_t) slot < st.promoted.size()) {
             st.promoted[(size_t) slot] = 0; // no longer a prefill writeback
+        }
+        if ((size_t) slot < st.prefetched.size()) {
+            st.prefetched[(size_t) slot] = 0;
         }
         return slot;
     }
@@ -1242,6 +1298,8 @@ public:
     // path already installed the same expert in the meantime (the data is dropped and the
     // claimed slot released).
     bool publish_slot_in_window(layer_state & st, int32_t expert, int32_t slot) {
+        st.expert_pending_slot[(size_t) expert] = -1;
+        st.pend_cv.notify_all();
         if (st.expert_to_slot[(size_t) expert] >= 0) {
             st.slot_to_expert[(size_t) slot] = kSlotFree;
             return false;
@@ -1249,6 +1307,9 @@ public:
         st.slot_to_expert[(size_t) slot] = expert;
         st.expert_to_slot[(size_t) expert] = slot;
         st.slot_age[(size_t) slot] = ++st.age;
+        if ((size_t) slot < st.prefetched.size()) {
+            st.prefetched[(size_t) slot] = 1;
+        }
         return true;
     }
 
@@ -1267,6 +1328,11 @@ public:
         int32_t slot = -1;
         {
             std::lock_guard<std::mutex> lock(st.mutex);
+            // The main thread can select slots for this layer while we wait for the lock.
+            if (layer <= active_layer.load(std::memory_order_relaxed)) {
+                lookahead.n_pred_stale.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
             slot = claim_slot_in_window(st, expert, keep);
         }
         if (slot < 0) {
@@ -1276,6 +1342,8 @@ public:
             read_expert_directv(st, expert, slot, /*window_mode=*/true);
         } catch (...) {
             std::lock_guard<std::mutex> lock(st.mutex);
+            st.expert_pending_slot[(size_t) expert] = -1;
+            st.pend_cv.notify_all();
             if (st.slot_to_expert[(size_t) slot] == kSlotPending) {
                 st.slot_to_expert[(size_t) slot] = kSlotFree;
             }
@@ -1305,7 +1373,8 @@ public:
             auto & tgt = layers[(size_t) target];
             std::lock_guard<std::mutex> lk(tgt.mutex);
             for (int32_t e : pred) {
-                if (e >= 0 && e < n_expert && tgt.expert_to_slot[(size_t) e] < 0) {
+                if (e >= 0 && e < n_expert && tgt.expert_to_slot[(size_t) e] < 0 &&
+                        tgt.expert_pending_slot[(size_t) e] < 0) {
                     need_read.push_back(e);
                 }
             }
@@ -1925,6 +1994,9 @@ public:
             st.expert_to_slot[(size_t) e] = dst;
             st.slot_age[(size_t) dst] = ++st.age;
             st.promoted[(size_t) dst] = 1;
+            if ((size_t) dst < st.prefetched.size()) {
+                st.prefetched[(size_t) dst] = 0;
+            }
             ++moved;
             --budget;
         }
@@ -2237,7 +2309,8 @@ void llama_moe_slot_runtime::process(
     }
     p.was_window = window_mode;
 
-    std::lock_guard<std::mutex> lock(state.mutex);
+    std::unique_lock<std::mutex> lock(state.mutex);
+    p.active_layer.store(layer, std::memory_order_relaxed);
 
     // Shared bank (prefill phase): all layers are views of the same physical slot tensors, so
     // the mapping of one layer is invalidated by the next layer's reads: clear it on every
@@ -2249,15 +2322,27 @@ void llama_moe_slot_runtime::process(
         impl::clear_layer_cache(state, /*keep_promoted=*/clear_current);
     }
 
-    std::vector<int32_t> experts;
+    // Arm the lookahead prefetch for the next MoE layer as early as possible: the worker
+    // then reads the predicted experts while the main path maps and installs this layer's
+    // experts and while the GPU computes. The prediction tensor is the next layer's router
+    // top-K over this layer's normed hidden state; the real routing below is unchanged.
+    if (p.lookahead.enabled && n_tokens_ub == 1 && lookahead_pred != nullptr) {
+        const int64_t t0 = now_ns();
+        p.read_i32_ids(lookahead_pred, p.scratch_pred);
+        p.readids_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+        p.arm_lookahead(layer + 1, p.scratch_pred);
+    }
+    auto & experts = p.scratch_experts;
     {
         const int64_t t0 = now_ns();
         p.read_i32_ids(expert_ids, experts);
         p.readids_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
     }
     const size_t count = experts.size();
-    std::vector<int32_t> slots(count);
-    std::vector<int32_t> request_index((size_t) p.n_expert, -1);
+    auto & slots = p.scratch_slots;
+    slots.resize(count);
+    auto & request_index = p.scratch_request_index;
+    request_index.assign((size_t) p.n_expert, -1);
     int32_t n_unique = 0;
     for (size_t i = 0; i < count; ++i) {
         if (experts[i] < 0 || experts[i] >= p.n_expert) {
@@ -2291,7 +2376,8 @@ void llama_moe_slot_runtime::process(
     // experts this layer has not been asked for yet but is likely to need on the next step
     // (or later in this batch). Eviction must avoid them, otherwise the entry that was just
     // predicted to be useful happens to be the oldest and gets swapped out.
-    std::vector<uint8_t> keep;
+    auto & keep = p.scratch_keep;
+    keep.clear();
     if (window_mode && p.lookahead.enabled) {
         std::vector<int32_t> pred;
         {
@@ -2324,8 +2410,42 @@ void llama_moe_slot_runtime::process(
     for (size_t pos = 0; !separate_prefill && pos < count; ++pos) {
         const int32_t expert = experts[pos];
         if (state.expert_to_slot[(size_t) expert] >= 0) {
-            slots[pos] = state.expert_to_slot[(size_t) expert];
+            const int32_t hit_slot = state.expert_to_slot[(size_t) expert];
+            slots[pos] = hit_slot;
+            if (p.lookahead.enabled && (size_t) hit_slot < state.prefetched.size() &&
+                    state.prefetched[(size_t) hit_slot]) {
+                p.lookahead.n_pf_used.fetch_add(1, std::memory_order_relaxed);
+                state.prefetched[(size_t) hit_slot] = 0;
+            }
             continue;
+        }
+        // A lookahead worker may already be reading this expert into the window right now
+        // (claimed slot, kSlotPending): wait briefly for its publish instead of reading the
+        // same bytes again on the critical path. On timeout fall back to the normal install.
+        if (window_mode && p.lookahead.enabled && state.expert_pending_slot[(size_t) expert] >= 0) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(3000);
+            bool done = false;
+            lock.unlock();
+            {
+                std::unique_lock<std::mutex> lk(state.mutex);
+                done = state.pend_cv.wait_until(lk, deadline, [&] {
+                    return state.expert_pending_slot[(size_t) expert] < 0;
+                });
+            }
+            lock.lock();
+            if (state.expert_to_slot[(size_t) expert] >= 0) {
+                const int32_t hit_slot = state.expert_to_slot[(size_t) expert];
+                slots[pos] = hit_slot;
+                if ((size_t) hit_slot < state.prefetched.size() && state.prefetched[(size_t) hit_slot]) {
+                    p.lookahead.n_pf_used.fetch_add(1, std::memory_order_relaxed);
+                    state.prefetched[(size_t) hit_slot] = 0;
+                }
+                p.lookahead.n_wait_hit.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            if (!done) {
+                p.lookahead.n_wait_timeout.fetch_add(1, std::memory_order_relaxed);
+            }
         }
         int32_t slot = -1;
         for (int32_t candidate = alloc_lo; candidate < alloc_hi; ++candidate) {
@@ -2372,12 +2492,22 @@ void llama_moe_slot_runtime::process(
         if (slot < 0) {
             throw bank_full();
         }
+        if (window_mode && p.lookahead.enabled) {
+            if (!keep.empty() && keep[(size_t) expert]) {
+                p.lookahead.n_miss_pred.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                p.lookahead.n_miss_unpred.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         const int32_t evicted = state.slot_to_expert[(size_t) slot];
         if (evicted >= 0) {
             state.expert_to_slot[(size_t) evicted] = kSlotFree;
         }
         if ((size_t) slot < state.promoted.size()) {
             state.promoted[(size_t) slot] = 0; // reassigned: no longer a prefill writeback
+        }
+        if ((size_t) slot < state.prefetched.size()) {
+            state.prefetched[(size_t) slot] = 0;
         }
         state.slot_age[(size_t) slot] = ++state.age;
         state.slot_to_expert[(size_t) slot] = expert;
@@ -2415,18 +2545,6 @@ void llama_moe_slot_runtime::process(
         const int64_t t0 = now_ns();
         p.write_i32_ids(slot_ids, slots);
         p.writeids_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
-    }
-
-    // Arm lookahead prefetch for the NEXT MoE layer. The prediction tensor (the next layer's
-    // router top-K over this layer's normed hidden state) rides on this CPU op as the second
-    // input of map_custom2. Reads for the predicted experts happen in the worker while the
-    // GPU computes this layer, and land in the next layer's own `.dec` window.
-    if (p.lookahead.enabled && n_tokens_ub == 1 && lookahead_pred != nullptr) {
-        std::vector<int32_t> pred;
-        const int64_t t0 = now_ns();
-        p.read_i32_ids(lookahead_pred, pred);
-        p.readids_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
-        p.arm_lookahead(layer + 1, pred);
     }
 
     p.cur.n_layers++;
