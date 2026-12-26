@@ -658,6 +658,12 @@ public:
     uint64_t pf_win = 0;
     bool was_window = false;
 
+    // Layer zero has no incoming lookahead. During decode it can use the idle
+    // prefill bank, indexed by expert id. Its ordinary window remains separate.
+    std::vector<uint8_t> bank_resident;
+    uint64_t bank_hits = 0;
+    uint64_t bank_loads = 0;
+
     // next-layer lookahead prediction / prefetch (decode only)
     lookahead_expert_prefetch lookahead;
     ggml_tensor * lookahead_pending = nullptr;
@@ -815,6 +821,11 @@ public:
         {
             promote_budget = model.moe_prefill_resident();
             promote_src_any = windows_disjoint_from_bank();
+            if (model.arch == LLM_ARCH_QWEN35MOE && first_moe_layer == 0 && decode_window > 0 &&
+                    n_slots == n_expert && layers[0].window_width < n_expert && promote_src_any &&
+                    layers[0].same_window_pack && moe_env_on("LLAMA_MOE_BANK_L0", true)) {
+                bank_resident.assign((size_t) n_expert, 0);
+            }
             if (promote_budget > 0 && !promote_src_any) {
                 moe_log("prefill-resident: off (decode window tensors overlap the prefill bank)");
                 promote_budget = 0;
@@ -863,6 +874,9 @@ public:
             flush_ubatch();
         }
         lookahead.report();
+        if (!bank_resident.empty()) {
+            moe_log("decode-bank-l0: hits=%llu loads=%llu", (unsigned long long) bank_hits, (unsigned long long) bank_loads);
+        }
         if (promote_budget > 0 && promote_moved.load(std::memory_order_relaxed) > 0) {
             moe_log("prefill-resident: moved=%llu bytes=%.1fMiB",
                     (unsigned long long) promote_moved.load(std::memory_order_relaxed),
@@ -2136,6 +2150,10 @@ int llama_moe_slot_runtime::decode_window() const {
     return pimpl->decode_window;
 }
 
+bool llama_moe_slot_runtime::decode_uses_bank(int layer) const {
+    return layer == 0 && !pimpl->bank_resident.empty();
+}
+
 int llama_moe_slot_runtime::window_max_rows() const {
     return pimpl->window_max_rows;
 }
@@ -2305,6 +2323,12 @@ void llama_moe_slot_runtime::process(
             }
         }
     }
+    // Any prefill layer can overwrite the shared bank. Never retain its decode
+    // mapping across a prefill, even when LLAMA_MOE_KEEP_DECODE is enabled.
+    if (!window_mode && p.was_window) {
+        std::fill(p.bank_resident.begin(), p.bank_resident.end(), 0);
+    }
+    const bool bank_decode = window_mode && decode_uses_bank(layer);
     p.was_window = window_mode;
 
     std::unique_lock<std::mutex> lock(state.mutex);
@@ -2366,7 +2390,7 @@ void llama_moe_slot_runtime::process(
             "layer %d requires more than %d unique experts in one graph; reduce ubatch or increase --moe-slot-bank",
             layer, alloc_hi - alloc_lo));
     };
-    if (n_unique > alloc_hi - alloc_lo) {
+    if (!bank_decode && n_unique > alloc_hi - alloc_lo) {
         throw bank_full();
     }
 
@@ -2405,13 +2429,30 @@ void llama_moe_slot_runtime::process(
     if (separate_prefill) {
         free_for_next = p.map_prefill(layer, n_rows, predict_prefill, experts, request_index, slots, pending);
     }
+    if (bank_decode) {
+        // The graph uses the prefill tensor for layer zero. Copy promoted
+        // window hits on demand, otherwise read straight into the bank.
+        for (size_t i = 0; i < count; ++i) {
+            const int32_t expert = experts[i];
+            slots[i] = expert;
+            if (request_index[(size_t) expert] < 0) {
+                continue;
+            }
+            request_index[(size_t) expert] = -1;
+            if (p.bank_resident[(size_t) expert]) {
+                ++p.bank_hits;
+            } else {
+                pending.push_back({ expert, expert, state.expert_to_slot[(size_t) expert] });
+            }
+        }
+    }
     // A layer may need both uncached experts and reads the worker has already started.
     // Install the former before waiting on the latter. Retain the original top-k order
     // in slots, including when a failed or timed-out prefetch needs a second wave.
     auto & deferred = p.scratch_deferred;
     deferred.clear();
     impl::install_timing early;
-    for (size_t i = 0; !separate_prefill && i < count + deferred.size(); ++i) {
+    for (size_t i = 0; !separate_prefill && !bank_decode && i < count + deferred.size(); ++i) {
         if (i == count && !pending.empty()) {
             // active_layer was set under this mutex. The worker cannot claim any more
             // slots for this layer, but it can publish its own disjoint pending slots.
@@ -2530,7 +2571,16 @@ void llama_moe_slot_runtime::process(
     }
 
     const int64_t t_inst0 = now_ns();
-    const impl::install_timing timing = p.install_pending(state, pending, window_mode);
+    const impl::install_timing timing = p.install_pending(state, pending, window_mode && !bank_decode);
+    if (bank_decode) {
+        for (const auto & item : pending) {
+            p.bank_resident[(size_t) item.expert] = 1;
+            if (item.window_slot < 0) {
+                ++p.bank_loads;
+                p.lookahead.n_miss_unpred.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
     p.install_ns.fetch_add(now_ns() - t_inst0, std::memory_order_relaxed);
     if (timing.n_win > 0) {
         p.wincopy_ns.fetch_add((uint64_t) timing.wincopy_sum_ns, std::memory_order_relaxed);
@@ -2552,7 +2602,9 @@ void llama_moe_slot_runtime::process(
         if (slots[i] < 0) {
             throw std::runtime_error("MoE expert was not installed");
         }
-        state.slot_age[(size_t) slots[i]] = ++state.age;
+        if (!bank_decode) {
+            state.slot_age[(size_t) slots[i]] = ++state.age;
+        }
     }
     {
         const int64_t t0 = now_ns();
@@ -2562,7 +2614,7 @@ void llama_moe_slot_runtime::process(
 
     p.cur.n_layers++;
     p.cur.unique_sum += n_unique;
-    p.cur.miss_sum += early.n + timing.n;
+    p.cur.miss_sum += early.n + timing.n - (bank_decode ? timing.n_win : 0);
     p.cur.win_sum += timing.n_win;
     if (n_rows > 1) {
         p.pf_unique += (uint64_t) n_unique;
