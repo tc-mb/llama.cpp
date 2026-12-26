@@ -25,6 +25,7 @@
 #include <unordered_map>
 #include <vector>
 
+
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
@@ -674,6 +675,7 @@ public:
     std::vector<int32_t> scratch_request_index;
     std::vector<int32_t> scratch_pred;
     std::vector<uint8_t> scratch_keep;
+    std::vector<pending_install> scratch_pending;
     // per-layer predicted expert ids (handed over by the previous layer's CPU op); used by
     // the eviction protection of the target layer
     std::vector<std::vector<int32_t>> predicted;
@@ -1325,6 +1327,20 @@ public:
         if (!st.enabled || expert < 0 || expert >= n_expert) {
             return false;
         }
+        // Yield to a main-path install that is reading right now (bounded wait, 0.5 ms) so the
+        // critical-path reads go first on the SSD. On by default; LLAMA_MOE_IO_PRIORITY=0
+        // disables the switch for A/B.
+        static const bool io_priority = [] {
+            const char * e = std::getenv("LLAMA_MOE_IO_PRIORITY");
+            return !(e && e[0] == '0');
+        }();
+        if (io_priority && main_io_active.load(std::memory_order_relaxed) > 0) {
+            const int64_t t_start = now_ns();
+            while (main_io_active.load(std::memory_order_relaxed) > 0 &&
+                   now_ns() - t_start < 500000) {
+                std::this_thread::sleep_for(std::chrono::microseconds(20));
+            }
+        }
         int32_t slot = -1;
         {
             std::lock_guard<std::mutex> lock(st.mutex);
@@ -1633,6 +1649,28 @@ public:
             return t;
         }
 
+        // Single-item fast path (the common decode case): run the read on the calling thread
+        // instead of handing it to the I/O pool (no worker wakeup, no per-call scratch vectors).
+        if (!stop && n == 1) {
+            const auto & item = pending[0];
+            t.n_th = 1;
+            const int64_t wall0 = now_ns();
+            if (item.window_slot >= 0) {
+                const int64_t tw0 = now_ns();
+                t.wincopy_bytes = copy_window_to_slot(state, item.slot, item.window_slot);
+                t.wincopy_sum_ns = now_ns() - tw0;
+                t.n = 1;
+                t.n_win = 1;
+            } else {
+                t.pread_sum_ns = read_expert_directv(state, item.expert, item.slot, window_mode);
+                t.pread_max_ns = t.pread_sum_ns;
+                t.n = 1;
+                t.bytes = window_mode ? state.dec_pack_stride : state.pack_bytes;
+            }
+            t.wall_ns = now_ns() - wall0;
+            return t;
+        }
+
         std::vector<std::string> errs((size_t) n);
         std::vector<int64_t> dts((size_t) n, 0);
         std::vector<int64_t> win_dts((size_t) n, 0);
@@ -1722,11 +1760,23 @@ public:
         return t;
     }
 
+    // main-path install active (LLAMA_MOE_IO_PRIORITY=1 lets the lookahead worker yield)
+    std::atomic<int> main_io_active{0};
+
     install_timing install_pending(layer_state & state, std::vector<pending_install> & pending, bool window_mode) {
         install_timing total;
         const int n = (int) pending.size();
         if (n <= 0) {
             return total;
+        }
+        main_io_active.fetch_add(1, std::memory_order_relaxed);
+        install_timing t_total;
+        if (n <= kLesIoChunk) {
+            // common decode/prefill case: the whole pending list fits in one wave, pass it
+            // straight through instead of copying it into a temporary vector every layer
+            t_total = install_packed_wave(state, pending, les_io_threads(), window_mode);
+            main_io_active.fetch_sub(1, std::memory_order_relaxed);
+            return t_total;
         }
         for (int offset = 0; offset < n; offset += kLesIoChunk) {
             const int n_wave = std::min(kLesIoChunk, n - offset);
@@ -1742,6 +1792,7 @@ public:
             total.wincopy_bytes += t.wincopy_bytes;
             total.bytes += t.bytes;
         }
+        main_io_active.fetch_sub(1, std::memory_order_relaxed);
         return total;
     }
 
@@ -2379,26 +2430,24 @@ void llama_moe_slot_runtime::process(
     auto & keep = p.scratch_keep;
     keep.clear();
     if (window_mode && p.lookahead.enabled) {
-        std::vector<int32_t> pred;
-        {
-            std::lock_guard<std::mutex> lk(p.pred_mtx);
-            auto & slot = p.predicted[(size_t) layer];
-            if (!slot.empty()) {
-                pred.swap(slot);
-            }
-        }
-        if (!pred.empty()) {
+        std::lock_guard<std::mutex> lk(p.pred_mtx);
+        auto & slot = p.predicted[(size_t) layer];
+        if (!slot.empty()) {
             keep.assign((size_t) p.n_expert, 0);
-            for (int32_t e : pred) {
+            for (int32_t e : slot) {
                 if (e >= 0 && e < p.n_expert) {
                     keep[(size_t) e] = 1;
                 }
             }
+            slot.clear(); // consumed: the next arm overwrites it
         }
     }
 
-    std::vector<impl::pending_install> pending;
-    pending.reserve((size_t) std::min((int32_t) p.n_slots, p.n_expert));
+    auto & pending = p.scratch_pending;
+    pending.clear();
+    if (pending.capacity() < (size_t) std::min((int32_t) p.n_slots, p.n_expert)) {
+        pending.reserve((size_t) std::min((int32_t) p.n_slots, p.n_expert));
+    }
     // Prefill with per-layer window reuse (block 13): assign the shared prefill bank slots
     // from the top down, reusing whatever the previous layer's speculative prefetch already
     // brought in for this layer, and copy experts that are resident in the decode window
