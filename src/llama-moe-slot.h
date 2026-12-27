@@ -37,6 +37,8 @@ public:
 
     // Per-layer decode window width (cache slots, 0 = disabled).
     int decode_window() const;
+    // During decode, use the shared bank instead of this layer's window.
+    bool decode_uses_bank(int layer) const;
     // Largest ubatch token count the decode window serves (1 = single-token decode only).
     // The graph phase (moe_decode_phase) and the runtime window_mode use this same value.
     int window_max_rows() const;
