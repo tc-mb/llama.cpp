@@ -1383,7 +1383,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(fd_mutex);
             for (const auto & kv : fds) {
-                if (fcntl(kv.second, F_NOCACHE, on ? 1 : 0) != 0) {
+                if (fcntl(kv.second.handle, F_NOCACHE, on ? 1 : 0) != 0) {
                     moe_log("F_NOCACHE toggle failed: %s", std::strerror(errno));
                 }
             }
