@@ -2,6 +2,8 @@
 
 The opt2.3 branch starts at the pure opt2.2 runtime. The historical experiments below that require Metal early commit need the separate opt2.2 M5 branch at 340d94957.
 
+The direct group compares A48 against the built-in 4711 MiB MoE cache on all nine text inputs. Use --cold and the same opt2.3 build for both arms. Each case has one warmup per arm and five measured pairs with alternating order. Both arms keep Metal early commit and decode profiling off.
+
 Use the trial group for t8, t7 and t2, trial-extra for t1, t3, t4, t5, t6 and long_4k, and trial-dialogue for four turns. All require --cold. Run C48 (default) paired with S48 (LLAMA_MOE_SPLIT_SINGLE=1) and A48 (LLAMA_MOE_ADAPT_READ=1) paired with F48 (LLAMA_MOE_PREFETCH_READ=4). All use the same binary without profiling. A48 versus C48 is a same-round comparison across pairs.
 
 Use `run.py timing --cold BUILD MODELS INPUTS OUTPUT` to collect per-layer diagnostics on t2, t7 and t8 with read limits 8 and 4. Keep these six profiled processes out of speed comparisons. The install counter measures the foreground waves, including bank copies. The wait counter measures time in the pending-read condition variable. First use is the first successful slot lookup after publication, recorded separately for the intended step and later steps.

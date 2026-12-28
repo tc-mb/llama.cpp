@@ -27,6 +27,7 @@ GROUPS['layer-fit'] = ('t1', 't5')
 GROUPS['timing'] = ('t2', 't7', 't8')
 GROUPS['trial'] = ('t8', 't7', 't2')
 GROUPS['trial-extra'] = ('t1', 't3', 't4', 't5', 't6', 'long_4k')
+GROUPS['direct'] = GROUPS['trial'] + GROUPS['trial-extra']
 METAL_ARMS = ('c48', 'e48', 'c80', 'e80')
 LAYER_ARMS = ('c48', 'w48', 'c80', 'w80')
 for suffix in ('','-extra','-fit'):
@@ -35,6 +36,7 @@ for suffix in ('','-extra','-fit'):
     GROUPS['capped'+suffix] = GROUPS['layer'+suffix]
 PAIRED = {'metal':METAL_ARMS, 'layer':LAYER_ARMS, 'combo':('c80','x80','e80','w80'),
           'trial':('c48','s48','a48','f48'),
+          'direct':('a48','mc4711'),
           'aligned':('e48','mc4711','x80','mc4800'), 'capped':('e48','r48','x80','z80'),
           'read4':('c48','f48','c80','f80'), 'depth10':('c48','k48','c80','k80')}
 for experiment in ('read4','depth10'):
@@ -372,9 +374,9 @@ def launch(args, folder, name, case, arm, initial, manifest):
         result['layers'] = list(layers.values())
     else:
         check('decode-profile:' not in log, 'unexpected profiling')
-    if aligned and mc:
+    if (aligned or args.group == 'direct') and mc:
         check(result['mib'] == {'mc4711':4708.12, 'mc4800':4798.95}[arm], 'official budget changed')
-    if not mc and args.group.split('-')[0] in ('layer','read4','depth10','combo','aligned','capped','timing','trial'):
+    if not mc and args.group.split('-')[0] in ('layer','read4','depth10','combo','aligned','capped','timing','trial','direct'):
         c = arm[1:]
         check(result['mib'] == {'48':4710.75, '80':7035.75}[c], 'expert budget changed')
         tag = 'on' if arm.startswith(('w','k','x','z')) else 'off'
@@ -398,7 +400,7 @@ def schedule(index, paired=None):
     # Rotate three pairs and alternate order inside each pair, keeping comparisons adjacent.
     pairs = [('c48', 'mc4711'), ('c80', 'mc4800'), ('c32', 'c64')]
     if paired:
-        pairs = [paired[:2], paired[2:]]
+        pairs = [paired[i:i+2] for i in range(0, len(paired), 2)]
     for r in range(5):
         start = ((r+index)//2 if paired else r+index)%len(pairs)
         groups = pairs[start:]+pairs[:start]
@@ -496,7 +498,7 @@ def main():
               'combined run requires a frozen profile and commit')
     else:
         check(not args.profile_head and not args.profile_sha, 'only combined runs use a frozen profile')
-    if args.profile or args.group.split('-')[0] in ('routes','read4','depth10','timing','trial'):
+    if args.profile or args.group.split('-')[0] in ('routes','read4','depth10','timing','trial','direct'):
         check(args.cold, 'window and prefetch experiments require --cold')
     check(not args.cold or args.group not in ('pilot', 'storage'), 'diagnostic groups choose their own cache policy')
     check(Path.cwd()==REPO and not read('git','status','--porcelain'), 'clean checkout required')
