@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <future>
 #include <mutex>
@@ -607,6 +608,8 @@ public:
     };
 
     const bool profile_decode = moe_env_on("LLAMA_MOE_PROFILE_DECODE", false);
+    const bool split_single = moe_env_on("LLAMA_MOE_SPLIT_SINGLE", false);
+    uint64_t split_reads = 0;
 
     struct layer_state {
         decode_profile profile;
@@ -951,6 +954,9 @@ public:
             flush_ubatch();
         }
         lookahead.report();
+        if (split_single) {
+            moe_log("decode-split: reads=%llu", (unsigned long long) split_reads);
+        }
         if (profile_decode) {
             for (size_t i = 0; i < layers.size(); ++i) {
                 if (layers[i].profile.steps > 0) {
@@ -1805,10 +1811,9 @@ public:
         }
     }
 
-    // Read the packed gate|up|down span of one expert with a single preadv, writing each family
-    // straight into its own slot. One syscall, one write per byte: no staging buffer and no
-    // second copy into the device buffer.
-    int64_t read_expert_directv(const layer_state & state, int32_t expert, int32_t slot, bool window_mode = false) {
+    // Read packed families straight into the slot, normally with one preadv.
+    int64_t read_expert_directv(const layer_state & state, int32_t expert, int32_t slot,
+                                bool window_mode = false, bool split = false) {
         // decode reads go into the layer's own `.dec` window tensor; prefill reads go into the
         // shared prefill view. Both tensor set and file geometry switch together.
         const std::vector<binding> & bindings = window_mode ? state.dec_bindings   : state.bindings;
@@ -1840,7 +1845,30 @@ public:
 #else
         const bool want_direct = false;
 #endif
-        readv_span(fd, offset, iov, n, want_direct);
+        // Only the caller of a single-item decode wave may submit to the main pool here.
+        // All families must finish writing their own tensor before we expose the slot.
+        if (split && n > 1 && les_io_threads() > 1) {
+            size_t offsets[8] = { offset };
+            for (int i = 1; i < n; ++i) {
+                offsets[i] = offsets[i - 1] + iov[i - 1].iov_len;
+            }
+            std::exception_ptr errors[8];
+            LesIoPool::get().run(n, les_io_threads(), [&](int i) {
+                try {
+                    readv_span(fd, offsets[i], &iov[i], 1, want_direct);
+                } catch (...) {
+                    errors[i] = std::current_exception();
+                }
+            });
+            for (int i = 0; i < n; ++i) {
+                if (errors[i]) {
+                    std::rethrow_exception(errors[i]);
+                }
+            }
+            ++split_reads;
+        } else {
+            readv_span(fd, offset, iov, n, want_direct);
+        }
         const int64_t dt = now_ns() - t0;
         stats.pread_ns.fetch_add(dt, std::memory_order_relaxed);
         stats.n_bytes.fetch_add(nbytes, std::memory_order_relaxed);
@@ -1948,7 +1976,10 @@ public:
                 t.n = 1;
                 t.n_win = 1;
             } else {
-                t.pread_sum_ns = read_expert_directv(state, item.expert, item.slot, window_mode);
+                if (window_mode && split_single) {
+                    t.n_th = std::min(readers, (int) state.dec_pack_order.size());
+                }
+                t.pread_sum_ns = read_expert_directv(state, item.expert, item.slot, window_mode, t.n_th > 1);
                 t.pread_max_ns = t.pread_sum_ns;
                 t.n = 1;
                 t.bytes = window_mode ? state.dec_pack_stride : state.pack_bytes;
