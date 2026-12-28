@@ -25,6 +25,8 @@ GROUPS['layer'] = ('t7', 't8', 'long_4k')
 GROUPS['layer-extra'] = ('t2', 't3', 't4', 't6')
 GROUPS['layer-fit'] = ('t1', 't5')
 GROUPS['timing'] = ('t2', 't7', 't8')
+GROUPS['trial'] = ('t8', 't7', 't2')
+GROUPS['trial-extra'] = ('t1', 't3', 't4', 't5', 't6', 'long_4k')
 METAL_ARMS = ('c48', 'e48', 'c80', 'e80')
 LAYER_ARMS = ('c48', 'w48', 'c80', 'w80')
 for suffix in ('','-extra','-fit'):
@@ -32,6 +34,7 @@ for suffix in ('','-extra','-fit'):
     GROUPS['aligned'+suffix] = GROUPS['layer'+suffix]
     GROUPS['capped'+suffix] = GROUPS['layer'+suffix]
 PAIRED = {'metal':METAL_ARMS, 'layer':LAYER_ARMS, 'combo':('c80','x80','e80','w80'),
+          'trial':('c48','s48','a48','f48'),
           'aligned':('e48','mc4711','x80','mc4800'), 'capped':('e48','r48','x80','z80'),
           'read4':('c48','f48','c80','f80'), 'depth10':('c48','k48','c80','k80')}
 for experiment in ('read4','depth10'):
@@ -298,6 +301,10 @@ def launch(args, folder, name, case, arm, initial, manifest):
     aligned = args.group.startswith('aligned')
     if args.group == 'timing':
         settings.append('LLAMA_MOE_PROFILE_DECODE=1')
+    if arm == 's48':
+        settings.append('LLAMA_MOE_SPLIT_SINGLE=1')
+    if arm == 'a48':
+        settings.append('LLAMA_MOE_ADAPT_READ=1')
     if aligned or arm.startswith(('e','x','r','z')):
         settings.append('GGML_METAL_EARLY_COMMIT=1')
     if arm.startswith(('w','x','z')):
@@ -342,6 +349,15 @@ def launch(args, folder, name, case, arm, initial, manifest):
         check(key in log, 'wrong library or executable '+key)
     check(meta['lib']==sha(lib), 'build changed')
     result.update(parse(log, arm, dialogue, aligned))
+    split = re.findall(r'decode-split: reads=(\d+)', log)
+    adapt = re.findall(r'decode-adapt: busy=(\d+) idle=(\d+)', log)
+    check(bool(split)==(arm=='s48') and bool(adapt)==(arm=='a48'), 'wrong decode switches')
+    if split:
+        check(len(set(split))==1 and int(split[0])>0, 'split inactive')
+        result['split'] = int(split[0])
+    if adapt:
+        check(len(set(adapt))==1 and int(adapt[0][0])>0, 'adaptive limit inactive')
+        result['busy'], result['idle'] = map(int, adapt[0])
     if args.group == 'timing':
         layers = {}
         for line in re.findall(r'decode-profile: [^\n]+', log):
@@ -358,7 +374,7 @@ def launch(args, folder, name, case, arm, initial, manifest):
         check('decode-profile:' not in log, 'unexpected profiling')
     if aligned and mc:
         check(result['mib'] == {'mc4711':4708.12, 'mc4800':4798.95}[arm], 'official budget changed')
-    if not mc and args.group.split('-')[0] in ('layer','read4','depth10','combo','aligned','capped','timing'):
+    if not mc and args.group.split('-')[0] in ('layer','read4','depth10','combo','aligned','capped','timing','trial'):
         c = arm[1:]
         check(result['mib'] == {'48':4710.75, '80':7035.75}[c], 'expert budget changed')
         tag = 'on' if arm.startswith(('w','k','x','z')) else 'off'
@@ -466,7 +482,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('group', choices=[*GROUPS, 'dialogue', 'metal-dialogue', 'storage', 'pilot',
                                           'routes', 'layer-dialogue', 'read4-dialogue', 'depth10-dialogue',
-                                          'combo-dialogue', 'capped-dialogue'])
+                                          'combo-dialogue', 'capped-dialogue', 'trial-dialogue'])
     parser.add_argument('--profile-sha', help='frozen calibration SHA-256 for the combined run')
     parser.add_argument('--profile-head', help='frozen calibration commit for the combined run')
     parser.add_argument('--profile', type=lambda s: Path(s).resolve(), help='completed routes attempt directory')
@@ -480,7 +496,7 @@ def main():
               'combined run requires a frozen profile and commit')
     else:
         check(not args.profile_head and not args.profile_sha, 'only combined runs use a frozen profile')
-    if args.profile or args.group.split('-')[0] in ('routes','read4','depth10','timing'):
+    if args.profile or args.group.split('-')[0] in ('routes','read4','depth10','timing','trial'):
         check(args.cold, 'window and prefetch experiments require --cold')
     check(not args.cold or args.group not in ('pilot', 'storage'), 'diagnostic groups choose their own cache policy')
     check(Path.cwd()==REPO and not read('git','status','--porcelain'), 'clean checkout required')
