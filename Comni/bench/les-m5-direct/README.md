@@ -1,5 +1,9 @@
 # LES direct I/O on a 32 GiB M5
 
+The opt2.3 branch starts at the pure opt2.2 runtime. The historical experiments below that require Metal early commit need the separate opt2.2 M5 branch at 340d94957.
+
+Use `run.py timing --cold BUILD MODELS INPUTS OUTPUT` to collect per-layer diagnostics on t2, t7 and t8 with read limits 8 and 4. Keep these six profiled processes out of speed comparisons. The install counter measures the foreground waves, including bank copies. The wait counter measures time in the pending-read condition variable. First use is the first successful slot lookup after publication, recorded separately for the intended step and later steps.
+
 This branch measures a 16 GiB deployment budget. It does not limit the operating system to 16 GiB. Use the same Metal executable for LES and the built-in MoE cache. Keep the model, benchmark prompts and output references outside the checkout.
 
 From a clean repository root, run `bash Comni/bench/les-m5-direct/prepare.sh NEW_BUILD_DIRECTORY MODEL_DIRECTORY`. This builds Release with Metal and OpenMP and checks the standard and packed MiniCPM-V 4.7 35B-A3B Q4_K_M files. It can create a missing packed model from the standard file. It never replaces an existing model.

@@ -564,7 +564,52 @@ public:
         std::atomic<int64_t>  pread_ns{0};
     };
 
+    // The layer mutex protects the timestamps and counters. Print only after the worker stops.
+    struct decode_profile {
+        struct stamp {
+            int target_step = 0;
+            int64_t ready_ns = 0;
+        };
+        std::vector<stamp> slots;
+        int steps = 0;
+        int misses = 0;
+        int one = 0;
+        int deferred = 0;
+        int waits = 0;
+        int published = 0;
+        int immediate = 0;
+        int later = 0;
+        int64_t elapsed_ns = 0;
+        int64_t install_ns = 0;
+        int64_t single_ns = 0;
+        int64_t wait_ns = 0;
+        int64_t ready_ns = 0;
+        int64_t later_ns = 0;
+
+        void consume(int32_t slot) {
+            const auto & s = slots[(size_t) slot];
+            if (s.target_step == steps) {
+                ++immediate;
+                ready_ns += now_ns() - s.ready_ns;
+            } else {
+                ++later;
+                later_ns += now_ns() - s.ready_ns;
+            }
+        }
+
+        void report(size_t layer) const {
+            moe_log("decode-profile: layer=%zu steps=%d misses=%d one=%d deferred=%d waits=%d published=%d immediate=%d later=%d "
+                    "elapsed_ns=%lld install_ns=%lld single_ns=%lld wait_ns=%lld ready_ns=%lld later_ns=%lld",
+                    layer, steps, misses, one, deferred, waits, published, immediate, later,
+                    (long long) elapsed_ns, (long long) install_ns, (long long) single_ns,
+                    (long long) wait_ns, (long long) ready_ns, (long long) later_ns);
+        }
+    };
+
+    const bool profile_decode = moe_env_on("LLAMA_MOE_PROFILE_DECODE", false);
+
     struct layer_state {
+        decode_profile profile;
         bool enabled = false;
         bool pack_ok = false;
         int32_t window_start = 0; // start slot of this layer's decode window (always 0: each layer has its own `.dec` view)
@@ -809,6 +854,11 @@ public:
 #endif
 #endif
         resolve_decode_window();
+        if (profile_decode) {
+            for (auto & st : layers) {
+                st.profile.slots.resize(st.slot_to_expert.size());
+            }
+        }
 
         // Lookahead prefetch writes into each target layer's decode window, so it requires
         // the per-layer window. The depth is the same K the model sized every `.dec` tensor
@@ -901,6 +951,13 @@ public:
             flush_ubatch();
         }
         lookahead.report();
+        if (profile_decode) {
+            for (size_t i = 0; i < layers.size(); ++i) {
+                if (layers[i].profile.steps > 0) {
+                    layers[i].profile.report(i);
+                }
+            }
+        }
         if (!bank_resident.empty()) {
             moe_log("decode-bank-l0: hits=%llu loads=%llu", (unsigned long long) bank_hits, (unsigned long long) bank_loads);
         }
@@ -1392,6 +1449,9 @@ public:
                 return false;
             }
             slot = claim_slot_in_window(st, expert, keep);
+            if (profile_decode && slot >= 0) {
+                st.profile.slots[(size_t) slot].target_step = st.profile.steps + 1;
+            }
         }
         if (slot < 0) {
             return false;
@@ -1408,7 +1468,12 @@ public:
             throw;
         }
         std::lock_guard<std::mutex> lock(st.mutex);
-        return publish_slot_in_window(st, expert, slot);
+        const bool published = publish_slot_in_window(st, expert, slot);
+        if (published && profile_decode) {
+            ++st.profile.published;
+            st.profile.slots[(size_t) slot].ready_ns = now_ns();
+        }
+        return published;
     }
 
     // Hand the next layer's predicted experts to the lookahead machinery (decode only).
@@ -2476,6 +2541,7 @@ void llama_moe_slot_runtime::process(
         ggml_tensor * slot_ids,
         const ggml_tensor * lookahead_pred) {
     impl & p = *pimpl;
+    const int64_t profile_start = p.profile_decode ? now_ns() : 0;
     if (!uses_layer(layer) ||
         expert_ids->type != GGML_TYPE_I32 ||
         slot_ids->type != GGML_TYPE_I32 ||
@@ -2593,6 +2659,10 @@ void llama_moe_slot_runtime::process(
 
     std::unique_lock<std::mutex> lock(state.mutex);
     p.active_layer.store(layer, std::memory_order_relaxed);
+    auto * profile = p.profile_decode && window_mode && n_tokens_ub == 1 ? &state.profile : nullptr;
+    if (profile) {
+        ++profile->steps;
+    }
 
     // Shared bank (prefill phase): all layers are views of the same physical slot tensors, so
     // the mapping of one layer is invalidated by the next layer's reads: clear it on every
@@ -2729,6 +2799,9 @@ void llama_moe_slot_runtime::process(
             if (p.lookahead.enabled && (size_t) hit_slot < state.prefetched.size() &&
                     state.prefetched[(size_t) hit_slot]) {
                 p.lookahead.n_pf_used.fetch_add(1, std::memory_order_relaxed);
+                if (profile) {
+                    profile->consume(hit_slot);
+                }
                 state.prefetched[(size_t) hit_slot] = 0;
             }
             continue;
@@ -2741,15 +2814,23 @@ void llama_moe_slot_runtime::process(
                 deferred.push_back(pos);
                 continue;
             }
+            const int64_t wait_start = profile ? now_ns() : 0;
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(3000);
             const bool done = state.pend_cv.wait_until(lock, deadline, [&] {
                 return state.expert_pending_slot[(size_t) expert] < 0;
             });
+            if (profile) {
+                ++profile->waits;
+                profile->wait_ns += now_ns() - wait_start;
+            }
             if (state.expert_to_slot[(size_t) expert] >= 0) {
                 const int32_t hit_slot = state.expert_to_slot[(size_t) expert];
                 slots[pos] = hit_slot;
                 if ((size_t) hit_slot < state.prefetched.size() && state.prefetched[(size_t) hit_slot]) {
                     p.lookahead.n_pf_used.fetch_add(1, std::memory_order_relaxed);
+                    if (profile) {
+                        profile->consume(hit_slot);
+                    }
                     state.prefetched[(size_t) hit_slot] = 0;
                 }
                 p.lookahead.n_wait_hit.fetch_add(1, std::memory_order_relaxed);
@@ -2883,6 +2964,19 @@ void llama_moe_slot_runtime::process(
     p.cur.wall_ns += early.wall_ns + timing.wall_ns;
     p.cur.pread_sum_ns += early.pread_sum_ns + timing.pread_sum_ns;
     p.cur.bytes += early.bytes + timing.bytes;
+    if (profile) {
+        profile->elapsed_ns += now_ns() - profile_start;
+        profile->deferred += (int) deferred.size();
+        const impl::install_timing * waves[] = { &early, &timing };
+        for (const auto * wave : waves) {
+            profile->misses += wave->n - wave->n_win;
+            profile->install_ns += wave->wall_ns;
+            if (wave->n == 1 && wave->n_win == 0) {
+                ++profile->one;
+                profile->single_ns += wave->wall_ns;
+            }
+        }
+    }
     if (layer == p.last_moe_layer) {
         p.flush_ubatch();
     }

@@ -24,6 +24,7 @@ GROUPS['metal-extra'] = ('t2', 't3', 't4', 't6')
 GROUPS['layer'] = ('t7', 't8', 'long_4k')
 GROUPS['layer-extra'] = ('t2', 't3', 't4', 't6')
 GROUPS['layer-fit'] = ('t1', 't5')
+GROUPS['timing'] = ('t2', 't7', 't8')
 METAL_ARMS = ('c48', 'e48', 'c80', 'e80')
 LAYER_ARMS = ('c48', 'w48', 'c80', 'w80')
 for suffix in ('','-extra','-fit'):
@@ -295,6 +296,8 @@ def launch(args, folder, name, case, arm, initial, manifest):
     lib = bin_dir/'libllama.dylib'
     settings = ['LLAMA_MOE_CACHE_DIRECT_IO=1'] if mc else ['LLAMA_MOE_F_NOCACHE=1', 'LLAMA_MOE_IO_PRIORITY=1']
     aligned = args.group.startswith('aligned')
+    if args.group == 'timing':
+        settings.append('LLAMA_MOE_PROFILE_DECODE=1')
     if aligned or arm.startswith(('e','x','r','z')):
         settings.append('GGML_METAL_EARLY_COMMIT=1')
     if arm.startswith(('w','x','z')):
@@ -339,9 +342,23 @@ def launch(args, folder, name, case, arm, initial, manifest):
         check(key in log, 'wrong library or executable '+key)
     check(meta['lib']==sha(lib), 'build changed')
     result.update(parse(log, arm, dialogue, aligned))
+    if args.group == 'timing':
+        layers = {}
+        for line in re.findall(r'decode-profile: [^\n]+', log):
+            data = {k:int(v) for k,v in re.findall(r'(\w+)=(\d+)', line)}
+            check(data == layers.setdefault(data['layer'], data), 'conflicting layer counters')
+        check(set(layers)==set(range(40)), 'incomplete profile')
+        check(all(d['steps']==127 and d['elapsed_ns'] >= d['install_ns']+d['wait_ns']
+                  and d['install_ns'] >= d['single_ns'] for d in layers.values()), 'inconsistent layer timing')
+        for a,b in [('misses','main_miss'), ('published','published')]:
+            check(sum(d[a] for d in layers.values())==result[b], 'inconsistent '+a)
+        check(sum(d['immediate']+d['later'] for d in layers.values())==result['pf_used'], 'first uses')
+        result['layers'] = list(layers.values())
+    else:
+        check('decode-profile:' not in log, 'unexpected profiling')
     if aligned and mc:
         check(result['mib'] == {'mc4711':4708.12, 'mc4800':4798.95}[arm], 'official budget changed')
-    if not mc and args.group.split('-')[0] in ('layer','read4','depth10','combo','aligned','capped'):
+    if not mc and args.group.split('-')[0] in ('layer','read4','depth10','combo','aligned','capped','timing'):
         c = arm[1:]
         check(result['mib'] == {'48':4710.75, '80':7035.75}[c], 'expert budget changed')
         tag = 'on' if arm.startswith(('w','k','x','z')) else 'off'
@@ -409,6 +426,11 @@ def run(args, folder, initial):
         return
     if args.cold:
         calibrate(args, folder, initial)
+    if args.group == 'timing':
+        for i, case in enumerate(GROUPS['timing']):
+            for arm in (('c48','f48') if i%2==0 else ('f48','c48')):
+                launch(args, folder, f'probe.{case}.{arm}', case, arm, initial, manifest)
+        return
     if args.group == 'routes':
         cases = {}
         for case in GROUPS['layer-fit']:
@@ -458,7 +480,7 @@ def main():
               'combined run requires a frozen profile and commit')
     else:
         check(not args.profile_head and not args.profile_sha, 'only combined runs use a frozen profile')
-    if args.profile or args.group.split('-')[0] in ('routes','read4','depth10'):
+    if args.profile or args.group.split('-')[0] in ('routes','read4','depth10','timing'):
         check(args.cold, 'window and prefetch experiments require --cold')
     check(not args.cold or args.group not in ('pilot', 'storage'), 'diagnostic groups choose their own cache policy')
     check(Path.cwd()==REPO and not read('git','status','--porcelain'), 'clean checkout required')
