@@ -28,6 +28,7 @@ GROUPS['timing'] = ('t2', 't7', 't8')
 GROUPS['trial'] = ('t8', 't7', 't2')
 GROUPS['trial-extra'] = ('t1', 't3', 't4', 't5', 't6', 'long_4k')
 GROUPS['direct'] = GROUPS['trial'] + GROUPS['trial-extra']
+GROUPS['stable'] = GROUPS['direct']
 METAL_ARMS = ('c48', 'e48', 'c80', 'e80')
 LAYER_ARMS = ('c48', 'w48', 'c80', 'w80')
 for suffix in ('','-extra','-fit'):
@@ -36,7 +37,7 @@ for suffix in ('','-extra','-fit'):
     GROUPS['capped'+suffix] = GROUPS['layer'+suffix]
 PAIRED = {'metal':METAL_ARMS, 'layer':LAYER_ARMS, 'combo':('c80','x80','e80','w80'),
           'trial':('c48','s48','a48','f48'),
-          'direct':('a48','mc4711'),
+          'direct':('a48','mc4711'), 'stable':('b48','mc4711'),
           'aligned':('e48','mc4711','x80','mc4800'), 'capped':('e48','r48','x80','z80'),
           'read4':('c48','f48','c80','f80'), 'depth10':('c48','k48','c80','k80')}
 for experiment in ('read4','depth10'):
@@ -305,8 +306,10 @@ def launch(args, folder, name, case, arm, initial, manifest):
         settings.append('LLAMA_MOE_PROFILE_DECODE=1')
     if arm == 's48':
         settings.append('LLAMA_MOE_SPLIT_SINGLE=1')
-    if arm == 'a48':
+    if arm in ('a48', 'b48'):
         settings.append('LLAMA_MOE_ADAPT_READ=1')
+    if arm == 'b48':
+        settings.append('LLAMA_MOE_RETAIN_REUSE=1')
     if aligned or arm.startswith(('e','x','r','z')):
         settings.append('GGML_METAL_EARLY_COMMIT=1')
     if arm.startswith(('w','x','z')):
@@ -353,7 +356,12 @@ def launch(args, folder, name, case, arm, initial, manifest):
     result.update(parse(log, arm, dialogue, aligned))
     split = re.findall(r'decode-split: reads=(\d+)', log)
     adapt = re.findall(r'decode-adapt: busy=(\d+) idle=(\d+)', log)
-    check(bool(split)==(arm=='s48') and bool(adapt)==(arm=='a48'), 'wrong decode switches')
+    check(bool(split)==(arm=='s48') and bool(adapt)==(arm in ('a48','b48')), 'wrong decode switches')
+    boosts = set(re.findall(r'decode-reuse: boosted=([0-9]+)', log))
+    check(bool(boosts)==(arm=='b48'), 'wrong retention switch')
+    if boosts:
+        check(len(boosts)==1 and int(next(iter(boosts)))>0, 'inactive retention')
+        result['boosts'] = int(next(iter(boosts)))
     if split:
         check(len(set(split))==1 and int(split[0])>0, 'split inactive')
         result['split'] = int(split[0])
@@ -374,9 +382,9 @@ def launch(args, folder, name, case, arm, initial, manifest):
         result['layers'] = list(layers.values())
     else:
         check('decode-profile:' not in log, 'unexpected profiling')
-    if (aligned or args.group == 'direct') and mc:
+    if (aligned or args.group in ('direct','stable')) and mc:
         check(result['mib'] == {'mc4711':4708.12, 'mc4800':4798.95}[arm], 'official budget changed')
-    if not mc and args.group.split('-')[0] in ('layer','read4','depth10','combo','aligned','capped','timing','trial','direct'):
+    if not mc and args.group.split('-')[0] in ('layer','read4','depth10','combo','aligned','capped','timing','trial','direct','stable'):
         c = arm[1:]
         check(result['mib'] == {'48':4710.75, '80':7035.75}[c], 'expert budget changed')
         tag = 'on' if arm.startswith(('w','k','x','z')) else 'off'
@@ -415,6 +423,8 @@ def run(args, folder, initial):
             'manifest':sha(args.inputs/'manifest.json'), 'binaries':(args.build/'binaries.sha256').read_text(),
             'original':(args.build/'original.sha256').read_text().split()[0],
             'packed':(args.build/'packed.sha256').read_text().split()[0]}
+    if args.group == 'stable':
+        meta['harness'] = read('git','-C',str(REPO),'rev-parse','HEAD')
     if args.helper:
         meta.update(files=args.files, cache_probe=sha(args.helper), mode='cold' if args.cold else 'pilot')
     if args.profile:
@@ -498,10 +508,16 @@ def main():
               'combined run requires a frozen profile and commit')
     else:
         check(not args.profile_head and not args.profile_sha, 'only combined runs use a frozen profile')
-    if args.profile or args.group.split('-')[0] in ('routes','read4','depth10','timing','trial','direct'):
+    if args.profile or args.group.split('-')[0] in ('routes','read4','depth10','timing','trial','direct','stable'):
         check(args.cold, 'window and prefetch experiments require --cold')
     check(not args.cold or args.group not in ('pilot', 'storage'), 'diagnostic groups choose their own cache policy')
-    check(Path.cwd()==REPO and not read('git','status','--porcelain'), 'clean checkout required')
+    if args.group == 'stable':
+        check(not read('git','-C',str(REPO),'status','--porcelain'), 'dirty benchmark checkout')
+        check(Path.cwd()==Path(read('git','rev-parse','--show-toplevel')), 'start at the runtime repository root')
+        check(read('git','rev-parse','HEAD')==(args.build/'revision').read_text().strip(), 'runtime revision mismatch')
+    else:
+        check(Path.cwd()==REPO, 'wrong checkout')
+    check(not read('git','status','--porcelain'), 'clean checkout required')
     check(read('/usr/sbin/sysctl','-n','machdep.cpu.brand_string')=='Apple M5', 'M5 required')
     check(int(read('/usr/sbin/sysctl','-n','hw.memsize'))==32*2**30, 'unexpected memory')
     revision = (args.build/'revision').read_text().strip()
