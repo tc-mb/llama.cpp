@@ -584,6 +584,9 @@ public:
         std::atomic<int64_t>  pread_ns{0};
     };
 
+    const bool retain_reuse = moe_env_on("LLAMA_MOE_RETAIN_REUSE", false);
+    uint64_t reuse_boosts = 0;
+
     struct layer_state {
         std::vector<int32_t> candidates;
         float scores[lookahead_expert_prefetch::kMaxDepth] = {};
@@ -613,6 +616,7 @@ public:
         std::vector<int32_t> expert_pending_slot;
         std::condition_variable pend_cv;
         std::vector<uint64_t> slot_age;
+        std::vector<uint64_t> last_demand;
         // 1 = this window slot holds a prefill writeback (kept across the prefill->decode switch)
         std::vector<uint8_t> promoted;
         // 1 = this window slot was filled by the lookahead prefetch worker (diagnostic)
@@ -764,6 +768,9 @@ public:
             state.expert_to_slot.assign((size_t) n_expert, kSlotFree);
             state.expert_pending_slot.assign((size_t) n_expert, -1);
             state.slot_age.assign((size_t) std::max(n_slots, 1), 0);
+            if (retain_reuse) {
+                state.last_demand.resize((size_t) n_expert);
+            }
             state.promoted.assign((size_t) std::max(n_slots, 1), 0);
             state.prefetched.assign((size_t) std::max(n_slots, 1), 0);
             userdata[il] = { nullptr, (int) il };
@@ -923,6 +930,9 @@ public:
             flush_ubatch();
         }
         lookahead.report();
+        if (retain_reuse) {
+            moe_log("decode-reuse: boosted=%llu", (unsigned long long) reuse_boosts);
+        }
         if (!bank_resident.empty()) {
             moe_log("decode-bank-l0: hits=%llu loads=%llu", (unsigned long long) bank_hits, (unsigned long long) bank_loads);
         }
@@ -1090,6 +1100,7 @@ public:
             }
         }
         std::fill(st.prefetched.begin(), st.prefetched.end(), 0);
+        std::fill(st.last_demand.begin(), st.last_demand.end(), 0);
         std::fill(st.expert_to_slot.begin(), st.expert_to_slot.end(), kSlotFree);
         for (const auto & p : keep) {
             st.slot_to_expert[(size_t) p.second] = p.first;
@@ -2899,6 +2910,17 @@ void llama_moe_slot_runtime::process(
         }
         if (!bank_decode) {
             state.slot_age[(size_t) slots[i]] = ++state.age;
+            if (p.retain_reuse && window_mode && n_tokens_ub == 1 && p.prefetch_unified) {
+                // A second recent demand earns a bounded LRU bonus. Speculative reads
+                // never count as demand, and the bonus cannot accumulate across hits.
+                auto & last = state.last_demand[(size_t) experts[i]];
+                const uint64_t width = (uint64_t) state.window_width;
+                if (last && state.age - last <= 2 * width) {
+                    state.slot_age[(size_t) slots[i]] += width;
+                    ++p.reuse_boosts;
+                }
+                last = state.age;
+            }
         }
     }
     {
