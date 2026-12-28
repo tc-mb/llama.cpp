@@ -318,6 +318,9 @@ struct lookahead_expert_prefetch {
     std::vector<int32_t> q_keep;
     int32_t arm_layer = -1;
     int32_t arm_n = 0;
+    const bool adaptive = moe_env_on("LLAMA_MOE_ADAPT_READ", false);
+    uint64_t trimmed_busy = 0;
+    uint64_t trimmed_idle = 0;
 
     std::atomic<uint64_t> n_armed{0};
     std::atomic<uint64_t> n_arm_queued{0};     // accepted into the queue behind the running job
@@ -374,6 +377,10 @@ struct lookahead_expert_prefetch {
     }
 
     void report() const {
+        if (adaptive) {
+            moe_log("decode-adapt: busy=%llu idle=%llu",
+                    (unsigned long long) trimmed_busy, (unsigned long long) trimmed_idle);
+        }
         const uint64_t n_ev_saved  = n_evict_saved.load(std::memory_order_relaxed);
         const uint64_t n_ev_forced = n_evict_forced.load(std::memory_order_relaxed);
         const uint64_t n_pred_only = n_predict_only.load(std::memory_order_relaxed);
@@ -400,7 +407,7 @@ struct lookahead_expert_prefetch {
     }
 
     void arm(int32_t layer_next, const std::vector<int32_t> & candidates,
-             const std::vector<int32_t> & keep) {
+             const std::vector<int32_t> & keep, const float * scores) {
         if (!enabled || layer_next < 0 || layer_next > last_moe_layer || candidates.empty()) {
             return;
         }
@@ -428,6 +435,19 @@ struct lookahead_expert_prefetch {
             return;
         }
         std::lock_guard<std::mutex> lk(mtx);
+        if (adaptive && n > 2 && !queued) {
+            // Preserve the first two candidates. Be more selective if this job must wait.
+            const bool busy = job_pending || job_running;
+            const float threshold = busy ? 0.05f : -0.10f;
+            int32_t take = 2;
+            for (int32_t i = 2; i < n; ++i) {
+                if (scores[i] >= threshold) {
+                    list[take++] = list[i];
+                }
+            }
+            (busy ? trimmed_busy : trimmed_idle) += n - take;
+            n = take;
+        }
         if (job_pending || job_running) {
             if (!queued) {
                 // keep one queued job so a busy worker does not drop this prediction
@@ -613,6 +633,8 @@ public:
 
     struct layer_state {
         decode_profile profile;
+        std::vector<int32_t> candidates;
+        float scores[lookahead_expert_prefetch::kMaxDepth] = {};
         bool enabled = false;
         bool pack_ok = false;
         int32_t window_start = 0; // start slot of this layer's decode window (always 0: each layer has its own `.dec` view)
@@ -1498,6 +1520,7 @@ public:
         // a new job while the previous one is still running).
         std::vector<int32_t> need_read;
         need_read.reserve(pred.size());
+        float scores[lookahead_expert_prefetch::kMaxDepth] = {};
         {
             auto & tgt = layers[(size_t) target];
             std::lock_guard<std::mutex> lk(tgt.mutex);
@@ -1507,12 +1530,16 @@ public:
                     need_read.push_back(e);
                 }
             }
+            if (lookahead.adaptive) {
+                tgt.candidates = need_read;
+                std::copy_n(tgt.scores, lookahead_expert_prefetch::kMaxDepth, scores);
+            }
         }
         lookahead.n_pred_cached.fetch_add(pred.size() - need_read.size(), std::memory_order_relaxed);
         if (!need_read.empty()) {
             // Cached predictions need no read, but the worker still needs the full set for
             // eviction protection when it claims a slot in the target window.
-            lookahead.arm(target, need_read, pred);
+            lookahead.arm(target, need_read, pred, scores);
         }
     }
 
@@ -2734,6 +2761,16 @@ void llama_moe_slot_runtime::process(
         if (request_index[(size_t) experts[i]] < 0) {
             request_index[(size_t) experts[i]] = n_unique++;
         }
+    }
+
+    if (p.lookahead.adaptive && window_mode && n_tokens_ub == 1) {
+        // Learn from the actual router, including candidates we chose not to read.
+        const size_t n = std::min(state.candidates.size(), (size_t) lookahead_expert_prefetch::kMaxDepth);
+        for (size_t i = 0; i < n; ++i) {
+            const float hit = request_index[(size_t) state.candidates[i]] >= 0 ? 0.5f : -0.5f;
+            state.scores[i] += (hit - state.scores[i]) / 16.0f;
+        }
+        state.candidates.clear();
     }
 
     int32_t alloc_lo = 0;
