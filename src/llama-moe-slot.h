@@ -51,7 +51,7 @@ public:
 
     // Next-layer lookahead prefetch (decode only, requires the decode window).
     bool lookahead_prefetch_enabled() const;
-    // 0 = off; 1..16 = predicted experts per layer (same value as the `.dec` width K).
+    // 0 = off; 1..16 = predicted experts per layer (same value as the staging depth K).
     int lookahead_prefetch_depth() const;
     // Prediction graph width for a ubatch of `rows` tokens: 0 = do not build the prediction
     // subgraph. rows == 1 returns the lookahead depth (decode); rows > 1 returns

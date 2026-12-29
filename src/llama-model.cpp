@@ -3170,6 +3170,20 @@ const ggml_tensor * llama_model::get_tensor(const char * name) const {
     return it->second;
 }
 
+const ggml_tensor * llama_model::get_tensor_meta(const char * name, ggml_backend_buffer_type_t & buft) const {
+    if (const auto * w = get_tensor(name)) {
+        buft = ggml_backend_buffer_get_type(w->buffer);
+        return w;
+    }
+    if (pimpl->moe_meta) {
+        if (const auto * entry = moe_experts_entry(name)) {
+            buft = ggml_backend_dev_buffer_type(dev_layer(entry->layer));
+            return ggml_get_tensor(pimpl->moe_meta.get(), name);
+        }
+    }
+    return nullptr;
+}
+
 llama_rope_params llama_model::get_rope_params(const llama_cparams & cparams, int il) const {
     llama_rope_params res;
 

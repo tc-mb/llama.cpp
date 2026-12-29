@@ -621,7 +621,7 @@ public:
         std::vector<int32_t> candidates;
         float scores[lookahead_expert_prefetch::kMaxDepth] = {};
         bool enabled = false;
-        int32_t window_start = 0; // start slot of this layer's decode window (always 0: each layer has its own `.dec` view)
+        int32_t window_start = 0; // start slot of this layer's decode window (always 0: each layer has its own view)
         int32_t window_width = 0; // total width in slots = c_layer + prefetch staging K
         size_t pack_base = 0;
         size_t pack_bytes = 0;
@@ -677,7 +677,7 @@ public:
     int32_t decode_window = 0;
     // largest ubatch width served by the window (used by both window_mode and moe_decode_phase)
     int32_t window_max_rows = 1;
-    // prefetch staging slots per layer (K); every `.dec` tensor is c_layer + K slots wide
+    // prefetch staging slots per layer (K); every decode view is c_layer + K slots wide
     int32_t prefetch_slots = 0;
     // unified LRU: prefetch and the main path share the whole window (c + K); `=0`
     // (LLAMA_MOE_PREFETCH_UNIFIED=0) partitions it instead: the main path uses [0, c) and
@@ -1007,7 +1007,8 @@ public:
                     ggml_tensor * window = nullptr;
                     if (st.window_width > 0) {
                         window = llama_moe_cache::view_bank(ctx.get(), bank, first, st.window_width);
-                        ggml_format_name(window, "%s.dec", w->name);
+                        // Adapters look up the logical weight by name in both phases.
+                        ggml_set_name(window, w->name);
                         first += st.window_width;
                     }
                     st.bindings.push_back({ w, prefill, window, entry });
@@ -1095,7 +1096,7 @@ public:
     // `keep_promoted` is only for the prefill -> decode switch: re-register the slots that
     // this frame's prefill wrote back into the decode window (pure integer work). Those
     // slots were never touched by prefill (prefill uses the shared prefill views, decode
-    // uses the `.dec` views, verified disjoint at init), so dropping the mapping would just
+    // uses the decode views, verified disjoint at init), so dropping the mapping would just
     // make the next step read them from the file again.
     static void clear_layer_cache(layer_state & st, bool keep_promoted = false) {
         std::vector<std::pair<int32_t, int32_t>> keep;
@@ -1300,7 +1301,7 @@ public:
     }
 
     // Run one prefetch job item: claim a slot in the target layer's window (protecting the
-    // target's prediction set `keep`), read into the `.dec` tensor outside the layer lock,
+    // target's prediction set `keep`), read into the decode view outside the layer lock,
     // then publish. On a failed read the claimed slot is released (never left kSlotPending
     // forever) before the error propagates.
     bool install_prefetch_into_window(int layer, int32_t expert, const std::vector<int32_t> & keep) {
@@ -2462,7 +2463,7 @@ void llama_moe_slot_runtime::process(
     // last layer may collect fewer rows (inp_out_ids), which must not change the phase
     const int32_t n_tokens_ub = p.cur.n_layers > 0 ? p.cur.n_tokens : n_rows;
 
-    // Per-layer decode window: small batches use each layer's own `.dec` view and keep their
+    // Per-layer decode window: small batches use each layer's own view and keep their
     // slot mapping across steps; large batches (prefill) use the shared bank and clear it per
     // layer. This must match the graph phase (moe_decode_phase): same window_max_rows and
     // ubatch width. A mismatch would run a layer against the wrong slot segment.

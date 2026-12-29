@@ -1094,7 +1094,7 @@ struct llama_model {
     // Uniform moe_decode_window() unless LLAMA_MOE_LAYER_WINDOWS overrides some layers.
     std::vector<int32_t> moe_layer_windows() const;
     // Prefetch staging slots per layer (K). Must match the slot runtime's lookahead depth
-    // so every `.dec` tensor is decode_window + moe_prefetch_slots() slots wide.
+    // so each layer reserves its requested capacity plus the prefetch slots.
     int32_t moe_prefetch_slots() const;
 
     ggml_backend_buffer_type_t select_buft(int il) const;
@@ -1102,6 +1102,9 @@ struct llama_model {
     bool has_tensor_overrides() const;
 
     const struct ggml_tensor * get_tensor(const char * name) const;
+
+    // Logical weight shape and placement for adapters, including context-owned expert weights.
+    const ggml_tensor * get_tensor_meta(const char * name, ggml_backend_buffer_type_t & buft) const;
 
     // the RoPE of a layer, used by both the model graph and the K-shift
     virtual llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const;
