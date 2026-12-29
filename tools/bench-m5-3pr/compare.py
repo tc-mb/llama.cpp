@@ -51,7 +51,14 @@ def cache_blocks(buffered):
             yield case, r, tuple(labels[(k + r + 3*i) % n] for k in order)
 
 
-def validate(log, arm, case, openmp, mmap=False):
+def les_cache_blocks():
+    for i, case in enumerate(('t8', 'long_4k')):
+        for r in range(6):
+            order = ('les', 'les-cached')
+            yield case, r, order[::-1] if (r+i) % 2 else order
+
+
+def validate(log, arm, case, openmp, mmap=False, les_cached=False):
     check(('OPENMP = 1' in log) == openmp, 'unexpected OpenMP runtime setting')
     check(('libomp.dylib' in log) == openmp, 'unexpected OpenMP library')
     if openmp:
@@ -65,11 +72,11 @@ def validate(log, arm, case, openmp, mmap=False):
     result = dict(pp=pp, tg=tg, tokens=CASES[case], steps=127, prefill_ms=float(times[0][0]),
                   decode_ms=float(times[1][0]),
                   load_ms=float(re.search(r'common_perf_print:\s+load time\s*=\s*([\d.]+) ms', log)[1]))
-    result.update(validate_cache(log, arm, mmap))
+    result.update(validate_cache(log, arm, mmap, les_cached))
     return result
 
 
-def validate_cache(log, arm, mmap=False):
+def validate_cache(log, arm, mmap=False, les_cached=False):
     les = arm.startswith('les')
     result = {}
     check(not re.search(r'fallback to shared bank|F_NOCACHE .*failed|failed to set F_NOCACHE|out of memory|'
@@ -104,7 +111,9 @@ def validate_cache(log, arm, mmap=False):
     else:
         check('MoE cache size =' not in log and 'moe_cache_reader:' not in log, 'cache conflict')
         prefix = ' '.join(f'{i}:{w+8}' for i, w in enumerate(ENTRY['widths'][:6]))
-        for marker in ('bypass (F_NOCACHE=1)', 'pack_layers=40/40 bank=256', 'preadv=on',
+        policy = 'page cache' if les_cached else 'bypass (F_NOCACHE=1)'
+        check(set(re.findall(r'experts page cache policy: ([^\n]+)', log)) == {policy}, 'LES file cache policy')
+        for marker in ('pack_layers=40/40 bank=256', 'preadv=on',
                        '40 layers bound decode tensors', 'on cache=39 + prefetch=8 slots/layer (unified LRU)',
                        'prefill-resident: on up to 32 ', 'lookahead-prefetch: on depth=8 read=8 window=on',
                        'layer widths on)', 'per-layer widths on', '(first MoE layers ' + prefix + ' '):
@@ -144,7 +153,7 @@ def launch(args, folder, case, r, label, initial):
         cmd += [f'LLVM_PROFILE_FILE={folder}/paths-%m.profraw']
     if les:
         env = ','.join(f'{i}:{w}' for i, w in enumerate(entry['widths']))
-        cmd += ['LLAMA_MOE_F_NOCACHE=1', 'LLAMA_MOE_IO_PRIORITY=1', 'LLAMA_MOE_ADAPT_READ=1',
+        cmd += ['LLAMA_MOE_F_NOCACHE='+str(int(mode != 'cached')), 'LLAMA_MOE_IO_PRIORITY=1', 'LLAMA_MOE_ADAPT_READ=1',
                 'LLAMA_MOE_RETAIN_REUSE=1', 'LLAMA_MOE_LAYER_WINDOWS='+env]
     else:
         cmd += ['LLAMA_MOE_CACHE_DIRECT_IO=0' if mmap else 'LLAMA_MOE_CACHE_DIRECT_IO=1']
@@ -159,8 +168,8 @@ def launch(args, folder, case, r, label, initial):
     meta = dict(revision=REVISIONS[arm], arm=arm, case=case, round=r, plan=entry, expected=target,
                 input_hash=sha(prompt), binary=sha(exe), library=sha(bin_dir/'libllama.dylib'),
                 cpu=sha(bin_dir/'libggml-cpu.dylib'), metal=sha(bin_dir/'libggml-metal.dylib'))
-    if args.cache_test:
-        meta['f_nocache'] = None if mmap else int(mode != 'buffered')
+    if args.cache_test or args.les_cache_test:
+        meta['f_nocache'] = None if mmap else int(mode not in ('buffered', 'cached'))
     meta['cache'] = bench.prepare_cache(args, folder, label, True, initial)
     result = bench.measure(folder, label, cmd, initial, meta, limit=entry['limit'])
     result['post_cache'] = bench.cache_action(args, 'inspect')
@@ -175,9 +184,10 @@ def launch(args, folder, case, r, label, initial):
     result['involuntary'] = int(re.search(r'(\d+)\s+involuntary context switches', perf)[1])
     result['voluntary'] = int(re.search(r'(\d+)\s+voluntary context switches', perf)[1])
     result['user_s'], result['sys_s'] = map(float, re.search(r'([\d.]+) user\s+([\d.]+) sys', perf).groups())
-    result.update(validate(log, arm, case, args.openmp, mmap))
-    if args.cache_test:
+    result.update(validate(log, arm, case, args.openmp, mmap, mode == 'cached'))
+    if args.cache_test or args.les_cache_test:
         result.update(f_nocache=meta['f_nocache'], label=label)
+    if args.cache_test:
         check(result['mc_slots'] == 2252, 'unexpected slot count')
     result.update(case=case, arm=arm, round=r, budget=4096, limit=8192, diagnostic=bool(args.coverage or mode=='buffered'))
     dump(folder/(label+'.json'), result)
@@ -190,6 +200,8 @@ def run(args):
     todo = [('t8', 0, ('combined',))] if args.coverage else list(blocks())
     if args.cache_test:
         todo = list(cache_blocks(args.buffered))
+    elif args.les_cache_test:
+        todo = list(les_cache_blocks())
     check(0 <= args.start < len(todo), 'start offset')
     args.calibrations = 0
     initial = start(args)
@@ -226,12 +238,15 @@ def main():
     p.add_argument('output', type=Path)
     p.add_argument('--coverage', type=Path)
     p.add_argument('--openmp', action='store_true')
-    p.add_argument('--cache-test', action='store_true', help='compare official readers against mmap')
+    group = p.add_mutually_exclusive_group()
+    group.add_argument('--cache-test', action='store_true', help='compare official readers against mmap')
+    group.add_argument('--les-cache-test', action='store_true', help='compare both LES file cache policies')
     p.add_argument('--buffered', type=Path, help='also compare diagnostic builds with F_NOCACHE=0')
     p.add_argument('--start', type=int, default=0)
     args = p.parse_args()
     check(not args.buffered or args.cache_test, 'buffered requires cache-test')
-    check(not args.cache_test or (args.openmp and not args.coverage), 'cache test requires OpenMP and no coverage')
+    cache_test = args.cache_test or args.les_cache_test
+    check(not cache_test or (args.openmp and not args.coverage), 'cache test requires OpenMP and no coverage')
     args.inputs = ROOT/'les-inputs-20261228'
     args.models = ROOT/'models'
     check(Path.cwd() == ROOT/'mc3-bench' and not read('git','status','--porcelain'), 'benchmark checkout')
@@ -252,6 +267,8 @@ def main():
         args.helper = args.output/'cache-pages'
         check(not args.helper.exists() and not (args.output/'metadata.json').exists(), 'use a new output directory')
         arms = ('official', 'combined') if args.cache_test else tuple(REVISIONS)
+        if args.les_cache_test:
+            arms = ('les',)
         builds = [(args.build, arm) for arm in arms]
         if args.buffered:
             check((args.buffered/'exit-code').read_text().strip() == '0', 'incomplete diagnostic build')
@@ -290,8 +307,8 @@ def main():
                         '-o',str(args.helper)], env=bench.CLEAN, check=True)
         dump(args.output/'metadata.json', dict(start=args.start, build=str(args.build), manifest=MANIFEST,
              harness=read('git','rev-parse','HEAD'), revisions={a: REVISIONS[a] for a in arms}, files=args.files,
-             cases={k: CASES[k] for k in ('t8', 'long_4k')} if args.cache_test else CASES,
-             cache_test=args.cache_test, buffered=str(args.buffered or ''),
+             cases={k: CASES[k] for k in ('t8', 'long_4k')} if cache_test else CASES,
+             cache_test=args.cache_test, les_cache_test=args.les_cache_test, buffered=str(args.buffered or ''),
              budget=ENTRY, support=OLD, os=read('sw_vers','-productVersion'), coverage=str(args.coverage or ''),
              cache_probe=sha(args.helper), openmp=args.openmp, time=now()))
         run(args)
