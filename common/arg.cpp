@@ -2920,6 +2920,39 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_FIT"));
     add_opt(common_arg(
+        {"--moe-slot-bank"}, "N",
+        "LES slot bank: number of resident routed expert slots (0 = map the experts with the file; "
+        "needs a model with a Les packed expert layout; cannot be combined with --moe-cache-mib)",
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("moe-slot-bank must be positive");
+            }
+            params.moe_slot_bank = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_SLOT_BANK"));
+    add_opt(common_arg(
+        {"--moe-decode-window"}, "N",
+        "LES decode window: resident routed expert slots per layer, reused across steps "
+        "(0 = off; costs N x MoE layers x expert size of RAM; needs --moe-slot-bank)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("moe-decode-window must be >= 0");
+            }
+            params.moe_decode_window = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_DECODE_WINDOW"));
+    add_opt(common_arg(
+        {"--moe-prefill-resident"}, "N",
+        "copy up to N experts per layer from a prefill into that layer's resident window, "
+        "so the next step does not read them again (needs --moe-decode-window; 0 = off)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("moe-prefill-resident must be >= 0");
+            }
+            params.moe_prefill_resident = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_PREFILL_RESIDENT"));
+    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",
