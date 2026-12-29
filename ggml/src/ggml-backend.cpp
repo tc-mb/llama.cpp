@@ -227,14 +227,6 @@ bool ggml_backend_buft_is_host(ggml_backend_buffer_type_t buft) {
     return false;
 }
 
-bool ggml_backend_buft_is_host_addressable(ggml_backend_buffer_type_t buft) {
-    GGML_ASSERT(buft);
-    if (buft->iface.is_host_addressable) {
-        return buft->iface.is_host_addressable(buft);
-    }
-    return ggml_backend_buft_is_host(buft);
-}
-
 ggml_backend_dev_t ggml_backend_buft_get_device(ggml_backend_buffer_type_t buft) {
     GGML_ASSERT(buft);
     return buft->device;
@@ -331,10 +323,6 @@ size_t ggml_backend_buffer_get_alloc_size(ggml_backend_buffer_t buffer, const st
 
 bool ggml_backend_buffer_is_host(ggml_backend_buffer_t buffer) {
     return ggml_backend_buft_is_host(ggml_backend_buffer_get_type(buffer));
-}
-
-bool ggml_backend_buffer_is_host_addressable(ggml_backend_buffer_t buffer) {
-    return ggml_backend_buft_is_host_addressable(ggml_backend_buffer_get_type(buffer));
 }
 
 void ggml_backend_buffer_set_usage(ggml_backend_buffer_t buffer, enum ggml_backend_buffer_usage usage) {
@@ -3224,34 +3212,6 @@ ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void) {
     };
 
     return &ggml_backend_cpu_buffer_type;
-}
-
-static const char * ggml_backend_cpu_buffer_type_alloc_only_get_name(ggml_backend_buffer_type_t buft) {
-    return "CPU (alloc-only)";
-
-    GGML_UNUSED(buft);
-}
-
-// Same allocator as the regular CPU buffer type, but a distinct buffer type: tensors placed on
-// it are allocated normally instead of being wrapped into the mmap'ed region of the model file.
-// Used for MoE expert slot tensors, whose content is written by the slot runtime at run time.
-ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type_alloc_only(void) {
-    static struct ggml_backend_buffer_type ggml_backend_cpu_buffer_type_alloc_only = {
-        /* .iface   = */ {
-            /* .get_name            = */ ggml_backend_cpu_buffer_type_alloc_only_get_name,
-            /* .alloc_buffer        = */ ggml_backend_cpu_buffer_type_alloc_buffer,
-            /* .alloc_buffer_n      = */ NULL,
-            /* .get_alignment       = */ ggml_backend_cpu_buffer_type_get_alignment,
-            /* .get_max_size        = */ NULL, // defaults to SIZE_MAX
-            /* .get_alloc_size      = */ NULL, // defaults to ggml_nbytes
-            /* .get_alloc_size_n    = */ NULL,
-            /* .is_host             = */ ggml_backend_cpu_buffer_type_is_host,
-        },
-        /* .device  = */ NULL,
-        /* .context = */ NULL,
-    };
-
-    return &ggml_backend_cpu_buffer_type_alloc_only;
 }
 
 static const char * ggml_backend_cpu_buffer_from_ptr_type_get_name(ggml_backend_buffer_type_t buft) {

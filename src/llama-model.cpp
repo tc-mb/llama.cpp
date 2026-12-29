@@ -5,7 +5,9 @@
 #include "llama-hparams.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
+#include "llama-moe-cache.h"
 #include "llama-moe-experts.h"
+#include "llama-moe-slot.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
 
@@ -1429,30 +1431,6 @@ static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices,
     return buft_list;
 }
 
-// Ask the device backend for a buffer type that is NOT the device default: tensors placed on
-// it are allocated normally instead of being wrapped into the mmap region of the model file
-// (see the is_default_buft check in llama_model_base::load_tensors). Used for MoE expert slot
-// tensors, whose content is written by the slot runtime at run time and does not come from
-// the file mapping.
-// Returns nullptr when the backend does not provide one.
-static ggml_backend_buffer_type_t make_alloc_only_buft(ggml_backend_dev_t dev) {
-    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
-    if (!reg) {
-        return nullptr;
-    }
-    auto fn = (ggml_backend_buffer_type_t (*)(size_t))
-        ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_buffer_type_alloc_only");
-    if (!fn) {
-        return nullptr;
-    }
-    for (size_t i = 0; i < ggml_backend_reg_dev_count(reg); ++i) {
-        if (ggml_backend_reg_dev_get(reg, i) == dev) {
-            return fn(i);
-        }
-    }
-    return nullptr;
-}
-
 // GPU: split if LLAMA_SPLIT_MODE_ROW -> GPU
 static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode split_mode, const float * tensor_split) {
     buft_list_t buft_list;
@@ -1530,9 +1508,6 @@ struct llama_model::impl {
 
     buft_list_t cpu_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
-
-    // per device: the alloc-only buffer type (see make_alloc_only_buft)
-    std::map<ggml_backend_dev_t, ggml_backend_buffer_type_t> alloc_only_buft;
 
     struct layer_dev {
         ggml_backend_dev_t dev;
@@ -2088,23 +2063,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // add CPU buffer types as a fallback
         buft_list.insert(buft_list.end(), pimpl->cpu_buft_list.begin(), pimpl->cpu_buft_list.end());
         pimpl->gpu_buft_list.emplace(dev.dev, std::move(buft_list));
-
-        if (ggml_backend_buffer_type_t buft = make_alloc_only_buft(dev.dev)) {
-            pimpl->alloc_only_buft.emplace(dev.dev, buft);
-        }
     }
 
     ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (cpu_dev == nullptr) {
         throw std::runtime_error(format("%s: no CPU backend found", __func__));
-    }
-
-    // the CPU device is not in `devices` (that list only holds GPU devices), register its
-    // alloc-only buffer type as well so slot tensors can be placed on the CPU
-    if (pimpl->alloc_only_buft.find(cpu_dev) == pimpl->alloc_only_buft.end()) {
-        if (ggml_backend_buffer_type_t buft = make_alloc_only_buft(cpu_dev)) {
-            pimpl->alloc_only_buft.emplace(cpu_dev, buft);
-        }
     }
 
     // calculate the split points
@@ -2182,8 +2145,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         layers.resize(hparams.n_layer_all);
 
-        // call the per-model loading function
+        // Describe the routed weights first. Only the banks and their views need storage.
+        if (moe_slot_bank_enabled()) {
+            ml.moe_meta = llama_moe_cache::init_ctx(4*layers.size());
+        }
         load_arch_tensors(ml);
+        if (ml.moe_meta) {
+            create_moe_slot_banks(ml);
+            ml.moe_meta.reset();
+        }
 
         for (int i = 0; i < n_layer_all; ++i) {
             auto & layer = layers[i];
@@ -2220,7 +2190,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         for (auto * cur = ggml_get_first_tensor(ctx_ptr.get()); cur != NULL; cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {
             const char * name = ggml_get_name(cur);
             tensors_by_name.emplace_back(name, cur);
-            if (!has_host_exps && is_host && strstr(name, "exps.weight") != nullptr) {
+            if (!has_host_exps && is_host && !ctx_key.slots && strstr(name, "exps.weight") != nullptr) {
                 has_host_exps = true;
             }
         }
@@ -2281,7 +2251,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
 
-        if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+        if (!ctx_key.slots && (ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
             const size_t max_size = ggml_get_max_tensor_size(ctx);
 
@@ -2303,20 +2273,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
             }
         } else {
-            ggml_backend_buffer_t buf;
-            if (ml.no_alloc) {
-                buf = ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0); // dummy buffer
-                for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-                    t->buffer = buf; // set dummy buffer for weights so that the backend scheduler won't try to allocate them
-                }
-            } else {
-                buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer
-            }
-            if (buf == nullptr) {
-                throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
-            }
+            auto buf = llama_memory_bufs::alloc_buf(ctx, buft, ml.no_alloc, ggml_backend_buft_name(buft));
             // lock the buffers that hold the tensors: a multi_buffer has no base, and its parts are pageable memory when pinning fails
-            if (use_mlock && !ml.no_alloc && ggml_backend_buffer_is_host(buf)) {
+            if (use_mlock && !ml.no_alloc && ggml_backend_buffer_is_host(buf.get())) {
                 std::vector<ggml_backend_buffer_t> lock_bufs;
                 for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
                     if (t->buffer != nullptr && std::find(lock_bufs.begin(), lock_bufs.end(), t->buffer) == lock_bufs.end()) {
@@ -2330,7 +2289,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     mlock_buf->grow_to(ggml_backend_buffer_get_size(lock_buf));
                 }
             }
-            bufs.emplace_back(buf);
+            bufs.emplace_back(std::move(buf));
         }
 
         std::vector<ggml_backend_buffer_t> buf_ptrs;
@@ -2346,7 +2305,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
 
-        ctx_bufs.emplace_back(ctx, std::move(buf_ptrs));
+        if (!ctx_key.slots) {
+            ctx_bufs.emplace_back(ctx, std::move(buf_ptrs));
+        }
     }
 
     if (llama_supports_gpu_offload()) {
@@ -2754,6 +2715,32 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
     }
+    if (ml.moe_meta && !(flags & TENSOR_SKIP) && tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
+            (tn.tensor == LLM_TENSOR_FFN_GATE_UP_EXPS || tn.tensor == LLM_TENSOR_FFN_GATE_EXPS ||
+             tn.tensor == LLM_TENSOR_FFN_UP_EXPS || tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS)) {
+        const std::string name = tn.str();
+        const auto * entry = moe_experts_entry(name.c_str());
+        const auto * weight = ml.check_tensor_dims(name, ne, false, false);
+        if (!entry) {
+            if (!weight && (flags & TENSOR_NOT_REQUIRED)) {
+                return nullptr;
+            }
+            throw std::runtime_error(format("missing expert layout for '%s'", name.c_str()));
+        }
+
+        ggml_tensor * t = ggml_new_tensor(ml.moe_meta.get(), entry->type, (int) ne.size(), ne.begin());
+        if (t->ne[2] != entry->expert_count || t->nb[2] != entry->bytes_per_expert ||
+                (weight && !llama_moe_cache::same_layout(t, weight))) {
+            throw std::runtime_error(format("expert layout mismatch for '%s'", name.c_str()));
+        }
+        if (weight) {
+            // The packed region supplies the bytes even if a separate weight is present.
+            ml.weights_map.erase(name);
+            ml.n_created++;
+        }
+        return ggml_set_name(t, name.c_str());
+    }
+
     // LES packed expert layout: a routed expert family is a view into the layer's carrier
     // tensor instead of a tensor of its own in the file
     auto create_weight = [&](const LLM_TN_IMPL & tn_, const std::initializer_list<int64_t> & ne_, int flags_) -> ggml_tensor * {
@@ -4214,52 +4201,83 @@ ggml_tensor * llama_model_base::create_packed_expert_view(llama_model_loader & m
     return ml.packed_expert_view(carrier, tn.str(), entry.type, ne, entry.offset_in_expert, entry.expert_stride);
 }
 
-ggml_tensor * llama_model_base::create_tensor_own_alloc(llama_model_loader & ml, const LLM_TN_IMPL & tn,
-        const std::initializer_list<int64_t> & ne, int flags) {
-    // The content of this tensor is not provided by the model file (MoE expert slots are
-    // written by the slot runtime). Put it on the alloc-only buffer type of the layer's
-    // device: it is not the device default, so load_tensors() does not wrap it into the
-    // mmap'ed region of the model file.
-    ggml_backend_dev_t dev = nullptr;
-    if (tn.bid != -1) {
-        dev = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).dev : pimpl->dev_output.dev;
+void llama_model_base::create_moe_slot_banks(llama_model_loader & ml) {
+    const int64_t prefill = moe_slot_bank_size();
+    const int32_t decode  = moe_decode_window();
+    const int32_t extra   = moe_prefetch_slots();
+    const auto widths = moe_layer_windows();
+
+    // Window widths are indexed by routed layer, excluding leading dense layers.
+    std::vector<int64_t> window(layers.size());
+    size_t routed = 0;
+    for (size_t il = 0; il < layers.size(); ++il) {
+        if (layers[il].ffn_down_exps && decode > 0) {
+            window[il] = widths.at(routed++) + extra;
+        }
     }
 
-    const auto it = dev ? pimpl->alloc_only_buft.find(dev) : pimpl->alloc_only_buft.end();
-    if (it == pimpl->alloc_only_buft.end()) {
-        return create_tensor(ml, tn, ne, flags);
+    size_t resident = 0;
+    int n_groups = 0;
+    int n_views = 0;
+    for (const auto & proj : llama_layer::moe_projections) {
+        struct group {
+            ggml_backend_dev_t dev;
+            ggml_tensor * ref;
+            int64_t capacity;
+            std::vector<int> layers;
+        };
+        std::vector<group> groups;
+        for (int il = 0; il < (int) layers.size(); ++il) {
+            ggml_tensor * w = layers[il].*proj.weight;
+            if (!w) {
+                continue;
+            }
+            auto dev = dev_layer(il);
+            auto it = std::find_if(groups.begin(), groups.end(), [&](const group & g) {
+                return g.dev == dev && llama_moe_cache::same_layout(g.ref, w);
+            });
+            if (it == groups.end()) {
+                groups.push_back({ dev, w, prefill, {} });
+                it = groups.end() - 1;
+            }
+            it->layers.push_back(il);
+            it->capacity += window[il];
+        }
+
+        // All layers share the prefix. Each decode view owns a disjoint suffix range.
+        for (const auto & g : groups) {
+            auto buft = llama_moe_slot_buffer_type(g.dev);
+            if (!buft) {
+                throw std::runtime_error(format("no CPU-writable expert slots on %s", ggml_backend_dev_name(g.dev)));
+            }
+            auto * ctx = ml.ctx_for_buft(hparams, buft, false, true);
+            auto * bank = llama_moe_cache::create_bank(ctx, g.ref, g.capacity);
+            ggml_format_name(bank, "%s.base", g.ref->name);
+            resident += ggml_nbytes(bank);
+            ++n_groups;
+
+            int64_t first = prefill;
+            for (int il : g.layers) {
+                auto & layer = layers[il];
+                const char * name = (layer.*proj.weight)->name;
+                layer.*proj.weight = llama_moe_cache::view_bank(ctx, bank, 0, prefill);
+                ggml_set_name(layer.*proj.weight, name);
+                ++n_views;
+                if (window[il] > 0) {
+                    layer.*proj.window = llama_moe_cache::view_bank(ctx, bank, first, window[il]);
+                    ggml_format_name(layer.*proj.window, "%s.dec", name);
+                    first += window[il];
+                }
+            }
+            GGML_ASSERT(first == g.capacity);
+        }
     }
 
-    // the buft list of this device varies per layer device; cache one per device
-    static std::map<ggml_backend_dev_t, buft_list_t> lists;
-    buft_list_t & list = lists[dev];
-    if (list.empty()) {
-        list.emplace_back(dev, it->second);
-    }
-
-    return ml.create_tensor(
-        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, &list,
-        tn, ne, flags);
-}
-
-ggml_tensor * llama_model_base::create_expert_tensor_from_manifest(llama_model_loader & ml, const LLM_TN_IMPL & tn,
-        const std::initializer_list<int64_t> & ne, ggml_type type) {
-    // A routed expert tensor that is absent from the GGUF (the LES packed layout keeps the
-    // expert bytes in the per-layer carrier): synthesize it from the layout entry's type and
-    // put it on the alloc-only buffer type, so the slot runtime can write the experts into it.
-    ggml_backend_dev_t dev = nullptr;
-    if (tn.bid != -1) {
-        dev = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).dev : pimpl->dev_output.dev;
-    }
-
-    const auto it = dev ? pimpl->alloc_only_buft.find(dev) : pimpl->alloc_only_buft.end();
-    if (it == pimpl->alloc_only_buft.end()) {
-        throw std::runtime_error(format(
-            "%s: backend has no alloc-only buft, cannot synthesize stripped expert tensor '%s'",
-            __func__, tn.str().c_str()));
-    }
-
-    return ml.create_tensor_alloc(hparams, it->second, tn.str(), ne, type);
+    LLAMA_LOG_INFO("%s: MoE slot bank %d groups, %.2f MiB resident; %d prefill windows%s\n",
+            __func__, n_groups, resident / 1024.0 / 1024.0, n_views,
+            decode > 0 ? format(", %d decode windows (c=%d, layer widths %s)", n_views, decode,
+                                std::getenv("LLAMA_MOE_LAYER_WINDOWS") ? "on" : "off").c_str()
+                       : " (no decode windows)");
 }
 
 llama_model_base::llama_model_base(const struct llama_model_params & params) : llama_model(params), model(this), tn(model->arch),

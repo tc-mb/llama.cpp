@@ -14,12 +14,6 @@ extern "C" {
     // Backend buffer type
     //
 
-    // CPU buffer type for tensors that are allocated on their own instead of being wrapped into
-    // the mmap'ed model file region (LES MoE expert slots). It is a distinct buffer type from
-    // ggml_backend_cpu_buffer_type() with the same allocator, so the loader's is_default_buft
-    // check does not map it.
-    GGML_API ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type_alloc_only(void);
-
     struct ggml_backend_buffer_type_i {
         const char *          (*get_name)        (ggml_backend_buffer_type_t buft);
         // allocate a buffer of this type
@@ -36,11 +30,6 @@ extern "C" {
         size_t                (*get_alloc_size_n)(ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors);
         // (optional) check if tensor data is in host memory and uses standard ggml tensor layout (defaults to false)
         bool                  (*is_host)         (ggml_backend_buffer_type_t buft);
-        // (optional) check if tensor data is directly addressable from the CPU, even though the buffer
-        // may still be a device buffer (e.g. Metal buffers with MTLResourceStorageModeShared on unified
-        // memory). when true, tensor->data is a valid host pointer and can be written directly with
-        // memcpy/pread instead of going through set_tensor (defaults to is_host)
-        bool                  (*is_host_addressable)(ggml_backend_buffer_type_t buft);
     };
 
     struct ggml_backend_buffer_type {

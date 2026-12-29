@@ -378,6 +378,18 @@ struct llama_layer {
     struct ggml_tensor * ffn_down_exps_dec    = nullptr;
     struct ggml_tensor * ffn_up_exps_dec      = nullptr;
     struct ggml_tensor * ffn_gate_up_exps_dec = nullptr;
+
+    struct moe_projection {
+        ggml_tensor * llama_layer::* weight;
+        ggml_tensor * llama_layer::* window;
+    };
+    static constexpr moe_projection moe_projections[] = {
+        { &llama_layer::ffn_gate_up_exps, &llama_layer::ffn_gate_up_exps_dec },
+        { &llama_layer::ffn_gate_exps,    &llama_layer::ffn_gate_exps_dec    },
+        { &llama_layer::ffn_up_exps,      &llama_layer::ffn_up_exps_dec      },
+        { &llama_layer::ffn_down_exps,    &llama_layer::ffn_down_exps_dec    },
+    };
+
     struct ggml_tensor * ffn_gate_inp_b    = nullptr;
     struct ggml_tensor * ffn_gate_exps_b   = nullptr;
     struct ggml_tensor * ffn_down_exps_b   = nullptr;
@@ -1209,16 +1221,7 @@ struct llama_model_base : public llama_model {
     ggml_tensor * create_packed_expert_view(llama_model_loader & ml, const LLM_TN_IMPL & tn,
             const std::initializer_list<int64_t> & ne, const llama_moe_experts_entry & entry);
 
-    // Create a tensor whose content is NOT provided by the model file (MoE expert slots filled
-    // by the slot runtime at run time). It is allocated on an alloc-only buffer type of the
-    // layer's device, so the mmap path of load_tensors() does not wrap it into the file mapping.
-    ggml_tensor * create_tensor_own_alloc(llama_model_loader & ml, const LLM_TN_IMPL & tn,
-            const std::initializer_list<int64_t> & ne, int flags);
-
-    // Synthesize a routed expert tensor that is absent from the GGUF (the LES packed layout
-    // stores the expert bytes in the per-layer carrier tensor) from the layout entry's type.
-    ggml_tensor * create_expert_tensor_from_manifest(llama_model_loader & ml, const LLM_TN_IMPL & tn,
-            const std::initializer_list<int64_t> & ne, ggml_type type);
+    void create_moe_slot_banks(llama_model_loader & ml);
 
     // helper: try merged gate_up_exps first, fall back to separate gate and up
     void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,

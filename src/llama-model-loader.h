@@ -74,14 +74,8 @@ struct llama_model_loader {
     int n_tensors = 0;
     int n_created = 0;
 
-    // number of the tensors above that were synthesized (not present in the GGUF, e.g. routed
-    // experts stripped from an LES file and rebuilt from the layout manifest)
-    int n_created_synthesized = 0;
-
-    // context of the last tensor created by create_tensor()/create_tensor_alloc()
-    struct ggml_context * last_create_ctx = nullptr;
-    // context of the routed expert tensors, captured by virtualize_expert_tensor()
-    struct ggml_context * expert_ctx = nullptr;
+    // Logical expert weights, replaced by cache views before buffer allocation.
+    ggml_context_ptr moe_meta;
 
     uint64_t n_elements = 0;
     size_t   n_bytes    = 0;
@@ -184,10 +178,14 @@ struct llama_model_loader {
     struct ctx_key {
         ggml_backend_buffer_type_t buft;
         bool lazy;
+        bool slots = false; // writable expert banks never wrap a file mapping
     };
 
     struct ctx_key_comparator {
         bool operator()(const ctx_key & lhs, const ctx_key & rhs) const {
+            if (lhs.slots != rhs.slots) {
+                return lhs.slots < rhs.slots;
+            }
             if (lhs.lazy != rhs.lazy) {
                 return lhs.lazy < rhs.lazy;
             }
@@ -271,43 +269,11 @@ struct llama_model_loader {
             bool allow_reshape) const;
 
     // Get (or create) the ggml context that holds the tensor metadata for this buffer type.
-    struct ggml_context * ctx_for_buft(const llama_hparams & hparams, ggml_backend_buffer_type_t buft, bool is_lazy = false);
+    struct ggml_context * ctx_for_buft(const llama_hparams & hparams, ggml_backend_buffer_type_t buft, bool is_lazy = false, bool slots = false);
 
     struct ggml_tensor * create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
-
-    // Create an empty tensor on the given buft; it does not come from the GGUF and is not added
-    // to weights_map (so load_all_data() leaves it alone). Used to synthesize routed experts
-    // that are stored in the LES expert region and filled by the slot runtime.
-    struct ggml_tensor * create_tensor_alloc(
-        const llama_hparams & hparams,
-        ggml_backend_buffer_type_t buft,
-        const std::string & name,
-        const std::initializer_list<int64_t> & ne,
-        enum ggml_type type);
-
-    // Change an expert tensor from n_expert to n_slots slots (ne[2]) and drop it from
-    // weights_map, so the slot runtime owns its contents.
-    void virtualize_expert_tensor(
-        struct ggml_tensor * tensor,
-        int64_t n_expert,
-        int64_t n_slots,
-        enum ggml_type experts_type,
-        size_t bytes_per_expert);
-
-    // Make dst a view of src so that the backend allocates only src.
-    void alias_expert_slot_tensor(struct ggml_tensor * dst, struct ggml_tensor * src);
-
-    // Create a new tensor (metadata only) that is a view of `n_slots` consecutive expert slots
-    // of `base`, starting at `slot_offset`. The tensor gets its data pointer when the base is
-    // allocated.
-    struct ggml_tensor * window_expert_slot_tensor(
-        const char * name,
-        struct ggml_tensor * base,
-        int64_t slot_offset,
-        int64_t n_slots,
-        size_t bytes_per_expert);
 
     void done_getting_tensors(bool partial = false) const;
 

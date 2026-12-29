@@ -44,6 +44,34 @@
 #include <io.h>
 #endif
 
+ggml_context_ptr llama_moe_cache::init_ctx(size_t n_tensors) {
+    ggml_init_params params = {
+        /*.mem_size   =*/ n_tensors*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr res(ggml_init(params));
+    if (!res) {
+        throw std::runtime_error("failed to create the MoE cache context");
+    }
+    return res;
+}
+
+bool llama_moe_cache::same_layout(const ggml_tensor * a, const ggml_tensor * b) {
+    return a->type == b->type && ggml_are_same_shape(a, b) && a->nb[2] == b->nb[2];
+}
+
+ggml_tensor * llama_moe_cache::create_bank(ggml_context * ctx, const ggml_tensor * w, int64_t n_slots) {
+    ggml_tensor * bank = ggml_new_tensor_3d(ctx, w->type, w->ne[0], w->ne[1], n_slots);
+    GGML_ASSERT(bank->nb[2] == w->nb[2]);
+    return bank;
+}
+
+ggml_tensor * llama_moe_cache::view_bank(ggml_context * ctx, ggml_tensor * bank, int64_t first, int64_t n_slots) {
+    GGML_ASSERT(first >= 0 && n_slots > 0 && first <= bank->ne[2] - n_slots);
+    return ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], n_slots, bank->nb[1], bank->nb[2], first*bank->nb[2]);
+}
+
 namespace {
 
 // ClassLRU: one LRU list per frequency class, over the experts of a group of layers
@@ -410,7 +438,8 @@ static void llama_moe_cache_for_each_host_fill_run(
 // gate, up, down or gate_up, down
 static std::vector<ggml_tensor *> llama_moe_cache_layer_experts(const llama_layer & layer, const llama_weight_scales * ws = nullptr, std::vector<llama_moe_cache_scales> * scales = nullptr) {
     std::vector<ggml_tensor *> res;
-    for (ggml_tensor * t : { layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
+    for (const auto & proj : llama_layer::moe_projections) {
+        ggml_tensor * t = layer.*proj.weight;
         if (t != nullptr) {
             res.push_back(t);
             if (scales != nullptr) {
@@ -426,7 +455,7 @@ static bool llama_moe_cache_same_layout(const std::vector<ggml_tensor *> & a, co
         return false;
     }
     for (size_t i = 0; i < a.size(); ++i) {
-        if (a[i]->type != b[i]->type || !ggml_are_same_shape(a[i], b[i]) || a[i]->nb[2] != b[i]->nb[2]) {
+        if (!llama_moe_cache::same_layout(a[i], b[i])) {
             return false;
         }
     }
@@ -1641,8 +1670,7 @@ struct llama_moe_cache::impl {
             ggml_context * ctx = devices[g.id].ctx.get();
             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
                 const ggml_tensor * t = g.ref[ip];
-                ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + n_zero + 1);
-                GGML_ASSERT(bank->nb[2] == t->nb[2]);
+                ggml_tensor * bank = create_bank(ctx, t, g.n_slots + n_zero + 1);
                 ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
                 g.banks.push_back(bank);
                 llama_moe_cache_scales scale_banks = {};
@@ -1666,7 +1694,7 @@ struct llama_moe_cache::impl {
                 }
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     ggml_tensor * bank   = g.banks[ip];
-                    ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
+                    ggml_tensor * cached = view_bank(ctx, bank, 0, g.n_slots + n_zero);
                     ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
                     llama_moe_cache_scales bound = scales[ip];
                     for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
@@ -2254,19 +2282,6 @@ struct llama_moe_cache::impl {
         const int64_t addr = (intptr_t) w->data;
         memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
         res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2; // the experts are the rows
-        return res;
-    }
-
-    static ggml_context_ptr init_ctx(size_t n_tensors) {
-        ggml_init_params params = {
-            /*.mem_size   =*/ n_tensors*ggml_tensor_overhead(),
-            /*.mem_buffer =*/ nullptr,
-            /*.no_alloc   =*/ true,
-        };
-        ggml_context_ptr res(ggml_init(params));
-        if (!res) {
-            throw std::runtime_error("failed to create the MoE cache context");
-        }
         return res;
     }
 
@@ -3171,8 +3186,7 @@ struct llama_moe_cache::impl {
             const int64_t n_total = gb.n_slots + n_zero + 1;
             for (size_t ip = 0; ip < gb.ref.size(); ++ip) {
                 const ggml_tensor * t = gb.ref[ip];
-                ggml_tensor * bank = ggml_new_tensor_3d(g.ctx0, t->type, t->ne[0], t->ne[1], n_total);
-                GGML_ASSERT(bank->nb[2] == t->nb[2]);
+                ggml_tensor * bank = create_bank(g.ctx0, t, n_total);
                 ggml_format_name(bank, "moe_cache.%d.%s", ig, t->name);
                 inp->devs[id].banks.push_back(add(bank));
                 llama_moe_cache_scales scale_banks = {};

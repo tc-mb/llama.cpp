@@ -1,6 +1,5 @@
 #include "llama-moe-slot.h"
 
-#include "ggml-backend.h"
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-experts.h"
@@ -46,7 +45,29 @@ struct iovec {
 #include <unistd.h>
 #endif
 
+ggml_backend_buffer_type_t llama_moe_slot_buffer_type(ggml_backend_dev_t dev) {
+    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return ggml_backend_cpu_buffer_type();
+    }
+    auto reg = ggml_backend_dev_backend_reg(dev);
+    if (!reg) {
+        return nullptr;
+    }
+    auto shared = (ggml_backend_buffer_type_t (*)(ggml_backend_dev_t))
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_shared_buffer_type");
+    return shared ? shared(dev) : nullptr;
+}
+
 namespace {
+
+bool is_slot_buffer(ggml_backend_buffer_t buf) {
+    if (!buf) {
+        return false;
+    }
+    auto buft = ggml_backend_buffer_get_type(buf);
+    auto dev  = ggml_backend_buft_get_device(buft);
+    return buft == ggml_backend_cpu_buffer_type() || (dev && buft == llama_moe_slot_buffer_type(dev));
+}
 
 // Parallel pread threads per layer wave.
 //
@@ -828,7 +849,7 @@ public:
         // not writable from the CPU.
         for (const auto & layer : layers) {
             for (const auto & b : layer.bindings) {
-                if (!b.tensor->buffer || !ggml_backend_buffer_is_host_addressable(b.tensor->buffer)) {
+                if (!is_slot_buffer(b.tensor->buffer)) {
                     throw std::runtime_error(format(
                         "MoE slot tensor '%s' is not CPU-addressable; preadv loading requires host-visible slots",
                         ggml_get_name(b.tensor)));
@@ -1265,7 +1286,7 @@ public:
                 }
                 if (fail.empty()) {
                     for (const auto & b : state.dec_bindings) {
-                        if (!b.tensor->buffer || !ggml_backend_buffer_is_host_addressable(b.tensor->buffer)) {
+                        if (!is_slot_buffer(b.tensor->buffer)) {
                             fail = format("layer %zu decode tensor '%s' is not CPU-addressable",
                                           il, ggml_get_name(b.tensor));
                             break;
@@ -1767,6 +1788,8 @@ public:
             readv_span_direct(file.direct, file.direct_align, offset, iov, niov);
             return;
         }
+#else
+        GGML_UNUSED(want_direct);
 #endif
         size_t done = 0;
         while (done < total) {

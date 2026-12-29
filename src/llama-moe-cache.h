@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml-backend.h"
+#include "ggml-cpp.h"
 
 #include <map>
 #include <memory>
@@ -53,6 +54,12 @@ enum llama_moe_cache_scale {
 // with a CPU share it then also calls the host from within the graph for the misses it leaves to the CPU, which are computed while the device computes the others
 class llama_moe_cache {
 public:
+    // Storage shared by the device cache and the per-layer expert windows.
+    static ggml_context_ptr init_ctx(size_t n_tensors);
+    static bool same_layout(const ggml_tensor * a, const ggml_tensor * b);
+    static ggml_tensor * create_bank(ggml_context * ctx, const ggml_tensor * w, int64_t n_slots);
+    static ggml_tensor * view_bank(ggml_context * ctx, ggml_tensor * bank, int64_t first, int64_t n_slots);
+
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
     // host_size is a host RAM tier between the cache and the model files, its misses are read into it (with direct I/O when it is on)

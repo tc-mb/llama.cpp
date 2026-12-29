@@ -1,11 +1,14 @@
 #pragma once
 
-#include "ggml.h"
+#include "ggml-backend.h"
 
 #include <cstdint>
 #include <memory>
 
 struct llama_model;
+
+// Buffer type for newly allocated slots that the CPU can fill directly.
+ggml_backend_buffer_type_t llama_moe_slot_buffer_type(ggml_backend_dev_t dev);
 
 // LES (Lookahead Expert Scheduling) MoE slot runtime.
 //
