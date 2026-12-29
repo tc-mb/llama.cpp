@@ -115,7 +115,7 @@ def guard(m, initial):
         raise MemoryStop(f'memory stop {initial} -> {m}')
 
 
-def measure(folder, name, command, initial, meta):
+def measure(folder, name, command, initial, meta, limit=LIMIT):
     def f(ext):
         return folder/(name+'.'+ext)
     check(idle(), 'another model is running')
@@ -157,14 +157,14 @@ def measure(folder, name, command, initial, meta):
     check(p.returncode==0, f'{name} rc={p.returncode}')
     perf = f('time').read_text()
     peak = int(re.search(r'(\d+)\s+peak memory footprint', perf)[1])/2**20
-    check(peak <= LIMIT, f'{name} peak footprint {peak:.1f} MiB')
+    check(peak <= limit, f'{name} peak footprint {peak:.1f} MiB (limit {limit})')
     wall = float(re.search(r'([\d.]+)\s+real', perf)[1])
     return dict(wall=wall, peak=peak, pressure_samples=len(samples), io_start=io_start, io_end=io_end,
                 ssd_mib=(io_end['bytes']-io_start['bytes'])/2**20,
                 pageouts=samples[-1]['Pageouts']-before['Pageouts'], sha=sha(f('out')))
 
 
-def parse(log, arm, dialogue, aligned=False):
+def parse(log, arm, dialogue, aligned=False, tier_window=None):
     for marker in ('MTL0 (Apple M5)', 'offloaded 41/41'):
         check(marker in log, 'missing '+marker)
     check(not re.search(r'fallback to shared bank|F_NOCACHE .*failed|failed to set F_NOCACHE|out of memory', log, re.I), 'runtime fallback')
@@ -204,10 +204,11 @@ def parse(log, arm, dialogue, aligned=False):
         c = int(arm[1:])
         depth = 10 if arm.startswith('k') else 8
         read_cap = 4 if arm.startswith(('f','r','z')) else depth
-        check(c in WINDOWS, 'window')
+        check(c in WINDOWS if tier_window is None else c == tier_window, 'window')
+        resident = min(c, 32) if tier_window is not None else 32
         for marker in ('bypass (F_NOCACHE=1)', 'pack_layers=40/40 bank=256', 'preadv=on',
                        '40 layers bound decode tensors', f'on cache={c} + prefetch={depth} slots/layer (unified LRU)',
-                       'prefill-resident: on up to 32', f'lookahead-prefetch: on depth={depth} read={read_cap} window=on'):
+                       f'prefill-resident: on up to {resident} ', f'lookahead-prefetch: on depth={depth} read={read_cap} window=on'):
             check(marker in log, 'missing '+marker)
         slot = re.search(r'MoE slot bank .*? ([\d.]+) MiB resident; .*?decode windows \(c=(\d+),', log)
         look = re.search(r'lookahead-prefetch: armed=[^\n]+', log)
