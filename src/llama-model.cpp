@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-mmap.h"
 #include "llama-moe-experts.h"
+#include "llama-moe-slot.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
 
@@ -31,6 +32,7 @@
 #include <cmath>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <regex>
 #include <sstream>
@@ -1549,6 +1551,8 @@ struct llama_model::impl {
 
     // LES expert layout with the experts streamed through the slot runtime (--moe-slot-bank)
     std::unique_ptr<llama_moe_experts> moe_experts;
+    std::once_flag moe_slots_init;
+    std::unique_ptr<llama_moe_slot_runtime> moe_slots;
     // LES packed expert layout, when the model file declares `les.moe.layout` and the
     // experts are mapped in place (no slot bank)
     std::unique_ptr<llama_moe_experts> moe_packed;
@@ -1928,9 +1932,9 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
             pimpl->moe_experts->expert_used_count() != (int32_t) hparams.n_expert_used()) {
             throw std::runtime_error("LES expert layout counts do not match model metadata");
         }
-        if (arch != LLM_ARCH_MINICPM5_MOE && arch != LLM_ARCH_QWEN35MOE) {
+        if (arch != LLM_ARCH_MINICPM5_MOE && arch != LLM_ARCH_QWEN4EXP && arch != LLM_ARCH_QWEN35MOE) {
             // the per-arch routed tensor creation is wired up block by block
-            throw std::runtime_error("moe_slot_bank is currently implemented only for minicpm5_moe and qwen35moe");
+            throw std::runtime_error("moe_slot_bank is currently implemented only for minicpm5_moe, qwen4exp and qwen35moe");
         }
 
         if (params.moe_slot_bank < (int32_t) hparams.n_expert_used()) {
@@ -4035,6 +4039,22 @@ const llama_moe_experts_entry * llama_model::moe_packed_entry(const char * tenso
 
 bool llama_model::moe_slot_bank_enabled() const {
     return pimpl->moe_experts != nullptr;
+}
+
+std::shared_ptr<llama_moe_slot_runtime> llama_model::acquire_moe_slots() const {
+    if (!moe_slot_bank_enabled()) {
+        return nullptr;
+    }
+    std::call_once(pimpl->moe_slots_init, [this] {
+        pimpl->moe_slots = std::make_unique<llama_moe_slot_runtime>(*this, false);
+    });
+    // Hand off the model's bank and its warm mapping after the previous context has synchronized.
+    if (!moe_slot_bank_in_use.test_and_set(std::memory_order_acquire)) {
+        return { pimpl->moe_slots.get(), [this](llama_moe_slot_runtime *) {
+            moe_slot_bank_in_use.clear(std::memory_order_release);
+        } };
+    }
+    return std::make_shared<llama_moe_slot_runtime>(*this, true);
 }
 
 int32_t llama_model::moe_slot_bank_size() const {

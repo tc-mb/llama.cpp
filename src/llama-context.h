@@ -378,7 +378,8 @@ private:
     llama_memory_ptr memory;
     llama_memory_params params_mem = {}; // kept to recreate the memory if auto flash attention resolves to disabled
     llama_moe_cache_ptr moe_cache;
-    std::unique_ptr<llama_moe_slot_runtime> moe_slots;
+    std::shared_ptr<llama_moe_slot_runtime> moe_slots;
+    bool moe_slots_pending = false;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};

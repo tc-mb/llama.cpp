@@ -373,6 +373,7 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
         // LES lookahead: prediction of the next block's experts. A dense block has no
         // per-layer slot CPU op to carry it, so the next (MoE) block's prediction gets an
         // op of its own; a MoE block carries it on its own slot-mapping CPU op.
+        moe_lookahead_pred = nullptr;
         if (lookahead && il + 1 < n_layer && moe_slots->uses_layer(il + 1)) {
             ggml_tensor * pred = build_prediction(cur, il + 1);
             ggml_build_forward_expand(gf, pred);
@@ -382,10 +383,8 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
                     ggml_build_forward_expand(gf, hand_off);
                 }
             } else {
-                moe_slots->set_lookahead_pred(pred);
+                moe_lookahead_pred = pred;
             }
-        } else if (moe_slots && (uint32_t) il >= hparams.n_layer_dense_lead) {
-            moe_slots->set_lookahead_pred(nullptr);
         }
 
         // MoE or dense FFN

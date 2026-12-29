@@ -1,6 +1,7 @@
 #include "llama-moe-slot.h"
 
 #include "ggml-backend.h"
+#include "ggml-cpp.h"
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-experts.h"
@@ -636,27 +637,12 @@ public:
         std::mutex mutex;
     };
 
-    struct bank_guard {
-        std::atomic_flag & in_use;
-
-        explicit bank_guard(std::atomic_flag & flag) : in_use(flag) {
-            if (in_use.test_and_set(std::memory_order_acquire)) {
-                throw std::runtime_error("only one context at a time can use a model with --moe-slot-bank");
-            }
-        }
-
-        bank_guard(const bank_guard &) = delete;
-        bank_guard & operator=(const bank_guard &) = delete;
-
-        ~bank_guard() {
-            in_use.clear(std::memory_order_release);
-        }
-    };
-
-    bank_guard bank_owner;
     const llama_model & model;
     const int32_t n_expert;
     const int32_t n_slots;
+    ggml_context_ptr bank_ctx;
+    std::vector<ggml_backend_buffer_ptr> bank_buffers;
+    std::unordered_map<ggml_tensor *, ggml_tensor *> bank_tensors;
     std::vector<layer_state> layers;
     std::vector<map_userdata> userdata;
 
@@ -721,7 +707,6 @@ public:
 
     // next-layer lookahead prediction / prefetch (decode only)
     lookahead_expert_prefetch lookahead;
-    ggml_tensor * lookahead_pending = nullptr;
     // layer the main path is currently processing (lets the prefetch worker skip stale
     // targets whose layer already ran)
     std::atomic<int32_t> active_layer{-1};
@@ -760,14 +745,67 @@ public:
     std::unordered_map<std::string, moe_file> fds;
     std::mutex fd_mutex;
 
-    explicit impl(const llama_model & model) :
-        bank_owner(model.moe_slot_bank_in_use),
+    void allocate_bank() {
+        std::unordered_map<ggml_backend_buffer_t, std::vector<ggml_tensor *>> groups;
+        for (const auto & layer : model.layers) {
+            for (auto * t : { layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps,
+                              layer.ffn_gate_up_exps_dec, layer.ffn_gate_exps_dec, layer.ffn_up_exps_dec, layer.ffn_down_exps_dec }) {
+                if (!t) {
+                    continue;
+                }
+                if (!t->buffer || !t->view_src || t->view_src->buffer != t->buffer) {
+                    throw std::runtime_error(format("invalid MoE slot view '%s'", ggml_get_name(t)));
+                }
+                // Preserve the shared prefill base and the disjoint decode offsets within this context.
+                auto & group = groups[t->buffer];
+                for (auto * src : { t->view_src, t }) {
+                    if (bank_tensors.emplace(src, nullptr).second) {
+                        group.push_back(src);
+                    }
+                }
+            }
+        }
+        bank_ctx.reset(ggml_init({ ggml_tensor_overhead() * bank_tensors.size(), nullptr, true }));
+        if (!bank_ctx) {
+            throw std::runtime_error("failed to allocate MoE slot tensor metadata");
+        }
+        for (auto & group : groups) {
+            auto & tensors = group.second;
+            for (auto *& src : tensors) {
+                auto * dst = ggml_dup_tensor(bank_ctx.get(), src);
+                ggml_set_name(dst, ggml_get_name(src));
+                std::memcpy(dst->nb, src->nb, sizeof(dst->nb));
+                if (src->view_src) {
+                    dst->view_src = bank_tensors.at(src->view_src);
+                    dst->view_offs = src->view_offs;
+                }
+                bank_tensors.at(src) = dst;
+                src = dst;
+            }
+            auto * buft = ggml_backend_buffer_get_type(group.first);
+            ggml_backend_buffer_ptr buffer(ggml_backend_buft_alloc_buffer_n(buft, tensors.data(), (int) tensors.size()));
+            if (!buffer) {
+                throw std::runtime_error("failed to allocate private MoE slot bank");
+            }
+            ggml_backend_buffer_set_usage(buffer.get(), ggml_backend_buffer_get_usage(group.first));
+            bank_buffers.push_back(std::move(buffer));
+        }
+    }
+
+    ggml_tensor * slot_tensor(ggml_tensor * weight) const {
+        return bank_ctx ? bank_tensors.at(weight) : weight;
+    }
+
+    impl(const llama_model & model, bool private_bank) :
         model(model),
         n_expert((int32_t) model.hparams.n_expert),
         n_slots(model.moe_slot_bank_size()),
         layers(model.layers.size()),
         userdata(model.layers.size()),
         predicted(model.layers.size()) {
+        if (private_bank) {
+            allocate_bank();
+        }
         for (size_t il = 0; il < model.layers.size(); ++il) {
             auto & state = layers[il];
             const auto & layer = model.layers[il];
@@ -1007,7 +1045,7 @@ public:
         if (out == nullptr) {
             out = &state.bindings;
         }
-        out->push_back({ tensor, entry });
+        out->push_back({ slot_tensor(tensor), entry });
     }
 
     static void finalize_pack_impl(const std::vector<binding> & bindings,
@@ -1548,9 +1586,8 @@ public:
                 }
             }
         }
-        static bool logged[2] = { false, false };
-        if (!logged[on ? 0 : 1]) {
-            logged[on ? 0 : 1] = true;
+        static std::atomic<bool> logged[2] = { {false}, {false} };
+        if (!logged[on ? 0 : 1].exchange(true, std::memory_order_relaxed)) {
             moe_log("experts read: %s page cache (%s phase)",
                     on ? "bypass" : "use", on ? "prefill" : "decode");
         }
@@ -2459,14 +2496,18 @@ void llama_moe_slot_runtime::map_custom_lookahead_only(
     p->arm_lookahead(target, ids);
 }
 
-llama_moe_slot_runtime::llama_moe_slot_runtime(const llama_model & model) :
-    pimpl(std::make_unique<impl>(model)) {
+llama_moe_slot_runtime::llama_moe_slot_runtime(const llama_model & model, bool private_bank) :
+    pimpl(std::make_unique<impl>(model, private_bank)) {
     for (auto & item : pimpl->userdata) {
         item.runtime = this;
     }
 }
 
 llama_moe_slot_runtime::~llama_moe_slot_runtime() = default;
+
+ggml_tensor * llama_moe_slot_runtime::slot_tensor(ggml_tensor * weight) const {
+    return pimpl->slot_tensor(weight);
+}
 
 bool llama_moe_slot_runtime::uses_layer(int layer) const {
     return layer >= 0 && layer < (int) pimpl->layers.size() && pimpl->layers[(size_t) layer].enabled;
@@ -2514,10 +2555,6 @@ int llama_moe_slot_runtime::routing_prediction_width(int64_t rows) const {
     return (int) pimpl->model.hparams.n_expert_used();
 }
 
-void llama_moe_slot_runtime::set_lookahead_pred(ggml_tensor * pred_ids) {
-    pimpl->lookahead_pending = pred_ids;
-}
-
 ggml_tensor * llama_moe_slot_runtime::build_lookahead_only(ggml_context * ctx, ggml_tensor * pred, int target_layer) {
     if (!pred || !uses_layer(target_layer) || !pimpl->lookahead.enabled) {
         return nullptr;
@@ -2528,12 +2565,11 @@ ggml_tensor * llama_moe_slot_runtime::build_lookahead_only(ggml_context * ctx, g
 ggml_tensor * llama_moe_slot_runtime::build_slot_ids_tensor(
         ggml_context * ctx,
         ggml_tensor * expert_ids,
-        int layer) {
+        int layer,
+        ggml_tensor * pred) {
     if (!uses_layer(layer)) {
         return expert_ids;
     }
-    ggml_tensor * pred = pimpl->lookahead_pending;
-    pimpl->lookahead_pending = nullptr;
     if (pimpl->lookahead.enabled && pred) {
         return ggml_map_custom2(ctx, expert_ids, pred, map_custom_lookahead, 1, &pimpl->userdata[(size_t) layer]);
     }
@@ -2611,7 +2647,6 @@ void llama_moe_slot_runtime::process(
     } else {
         p.prefill_target = -1;
     }
-    // This runtime owns the model's slot bank and decode windows.
     const bool reuse_windows = p.decode_window > 0;
     const bool separate_prefill = reuse_windows && !window_mode && p.pf_k < 2;
     const bool predict_prefill = separate_prefill && p.lookahead.enabled && p.lookahead.read_n > 0;
@@ -2631,10 +2666,9 @@ void llama_moe_slot_runtime::process(
             return e && e[0] == '1' && e[1] == '\0';
         }();
         if (keep_decode) {
-            static bool logged = false;
-            if (!logged) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true, std::memory_order_relaxed)) {
                 moe_log("decode-cache: keeping window mapping across prefill (LLAMA_MOE_KEEP_DECODE=1)");
-                logged = true;
             }
         } else {
             for (size_t il = 0; il < p.layers.size(); ++il) {

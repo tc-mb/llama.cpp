@@ -366,7 +366,7 @@ extern "C" {
         // host-addressable slot tensors); zero maps the experts with the file. A non-zero bank
         // on a model that declares no layout is rejected at load time, and it cannot be combined
         // with the official MoE cache (moe_cache_size).
-        // With a non-zero bank, only one context at a time can use this model.
+        // One context uses the model's bank. Each additional live context allocates a private bank.
         int32_t moe_slot_bank;
 
         // LES per-layer decode window: number of resident expert slots **per layer** that

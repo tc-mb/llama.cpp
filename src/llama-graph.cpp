@@ -2076,12 +2076,16 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         cur_mm = build_f32_input(cur_mm);
     }
 
-    // the experts in the MoE cache are selected by their slots
-    ggml_tensor * res = slots == nullptr ?
-        ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
-        ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w, il) : w, cur_mm, slots,
-            w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT, il) : w_s) : nullptr,
-            x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT,  il) : x_s) : nullptr);
+    // Only the base matmul reads physical slots. Keep w and ids for the adapter below.
+    const bool use_les = slots && moe_slots && moe_slots->uses_layer(il);
+    const bool use_cache = slots && cached && !use_les;
+    ggml_tensor * w_mm = use_les ? moe_slots->slot_tensor(w) : w;
+    if (use_cache) {
+        w_mm = moe_cache->get_experts(w, il);
+        w_s = w_s ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT, il) : nullptr;
+        x_s = x_s ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT,  il) : nullptr;
+    }
+    ggml_tensor * res = ggml_mul_mat_id_ext(ctx0, w_mm, cur_mm, slots ? slots : ids, w_s, x_s);
 
     if (f32_act && res->type != GGML_TYPE_F32) {
         ggml_set_type(res, GGML_TYPE_F32);
@@ -2089,7 +2093,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
 
     set_prec_mm_id(res, w);
 
-    if (slots != nullptr && cached) {
+    if (use_cache) {
         moe_cache->set_matmul_backend(*this, res, w, il);
     }
 
@@ -2709,10 +2713,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // LES slot runtime: the CPU custom op maps the expert ids to slot ids and installs the
     // missing experts into the slot tensors before the expert matmuls run
     const bool slot_runtime = moe_slots != nullptr && moe_slots->uses_layer(il);
-    ggml_tensor * selected_experts_mm = selected_experts;
+    ggml_tensor * selected_slots = nullptr;
     if (slot_runtime) {
-        selected_experts_mm = moe_slots->build_slot_ids_tensor(ctx0, selected_experts, il);
-        cb(selected_experts_mm, "ffn_moe_slots", il);
+        selected_slots = moe_slots->build_slot_ids_tensor(ctx0, selected_experts, il, moe_lookahead_pred);
+        cb(selected_slots, "ffn_moe_slots", il);
     }
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
@@ -2739,18 +2743,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             ggml_set_compute_type(ctx0, GGML_TYPE_F32);
         }
 
-        // the matmul ids: slot ids from the LES slot runtime, cache slots from the MoE cache,
-        // or the real expert ids (weights and biases always use the real expert ids)
-        auto mm_id = [&](ggml_tensor * w, ggml_tensor * x, ggml_tensor * ids_a, ggml_tensor * mm_ids_a, bool cached_a) -> ggml_tensor * {
-            if (slot_runtime) {
-                return build_lora_mm_id(w, x, selected_experts_mm, nullptr, true, il);
-            }
-            return build_lora_mm_id(w, x, ids_a, mm_ids_a, cached_a, il);
-        };
-
         if (gate_up_exps) {
             // merged gate_up path: one mul_mat_id, then split into gate and up views
-            ggml_tensor * gate_up = mm_id(gate_up_exps, cur, ids, mm_ids, cached); // [n_ff*2, n_expert_used, n_tokens]
+            ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, mm_ids, cached, il); // [n_ff*2, n_expert_used, n_tokens]
             cb(gate_up, "ffn_moe_gate_up", il);
 
             if (gate_up_exps_b) {
@@ -2765,7 +2760,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cb(up, "ffn_moe_up", il);
         } else {
             // separate gate and up path
-            up = mm_id(up_exps, cur, ids, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
+            up = build_lora_mm_id(up_exps, cur, ids, mm_ids, cached, il); // [n_ff, n_expert_used, n_tokens]
             cb(up, "ffn_moe_up", il);
 
             if (up_exps_b) {
@@ -2774,7 +2769,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             }
 
             if (gate_exps) {
-                cur = mm_id(gate_exps, cur, ids, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
+                cur = build_lora_mm_id(gate_exps, cur, ids, mm_ids, cached, il); // [n_ff, n_expert_used, n_tokens]
                 cb(cur, "ffn_moe_gate", il);
             } else {
                 cur = up;
@@ -2886,7 +2881,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cur = amax_src1.res;
         }
 
-        ggml_tensor * experts = mm_id(down_exps, cur, ids, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
+        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached, il); // [n_embd, n_expert_used, n_tokens]
         cb(experts, "ffn_moe_down", il);
 
         if (amax_src1.scale_s) {
@@ -2897,7 +2892,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     };
 
     ggml_tensor * experts = cache.slots == nullptr ?
-        build_experts(cur, selected_experts, nullptr, true) :
+        build_experts(cur, selected_experts, selected_slots, true) :
         moe_cache->build_experts(*this, cache, cur, selected_experts,
                 [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
                     return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);

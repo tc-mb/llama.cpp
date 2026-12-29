@@ -443,9 +443,7 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
             cb(lookahead_next, "prefetch_topk", il);
             ggml_build_forward_expand(gf, lookahead_next);
         }
-        if (moe_slots) {
-            moe_slots->set_lookahead_pred(lookahead_next);
-        }
+        moe_lookahead_pred = lookahead_next;
 
         // MOE FFN layer
         cur = build_layer_ffn(attn_post_norm, il);

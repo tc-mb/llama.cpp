@@ -1199,6 +1199,7 @@ struct llm_graph_context {
     const llama_moe_cache        * moe_cache;
     llama_moe_slot_runtime       * moe_slots;
     bool                           moe_decode_phase;
+    ggml_tensor                  * moe_lookahead_pred = nullptr;
 
     const llama_hadamard * hdmd;
 
@@ -1263,7 +1264,7 @@ struct llm_graph_context {
               ggml_tensor * cur) const;
 
     // do mat_mul_id, while optionally apply lora and the weight scale
-    // if slots is set, the experts are selected by slots instead of ids, from the MoE cache of layer il if cached (see llama_moe_cache::build_lookup)
+    // slots index the LES bank or MoE cache. LoRA always uses the logical expert ids.
     ggml_tensor * build_lora_mm_id(
               ggml_tensor * w,   // ggml_tensor * as
               ggml_tensor * cur, // ggml_tensor * b

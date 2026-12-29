@@ -14,18 +14,20 @@ struct llama_model;
 // bytes of an expert directly into the slot tensors, with no staging copy.
 class llama_moe_slot_runtime {
 public:
-    explicit llama_moe_slot_runtime(const llama_model & model);
+    llama_moe_slot_runtime(const llama_model & model, bool private_bank);
     ~llama_moe_slot_runtime();
 
     llama_moe_slot_runtime(const llama_moe_slot_runtime &) = delete;
     llama_moe_slot_runtime & operator=(const llama_moe_slot_runtime &) = delete;
+
+    ggml_tensor * slot_tensor(ggml_tensor * weight) const;
 
     // true if the layer has routed experts managed by this runtime
     bool uses_layer(int layer) const;
 
     // Wrap the expert ids tensor with a CPU custom op that maps expert ids to slot ids and
     // installs the missing experts before the matmul runs.
-    ggml_tensor * build_slot_ids_tensor(ggml_context * ctx, ggml_tensor * expert_ids, int layer);
+    ggml_tensor * build_slot_ids_tensor(ggml_context * ctx, ggml_tensor * expert_ids, int layer, ggml_tensor * pred);
 
     // Called by the custom op during graph execution. `lookahead_pred` is the next layer's
     // predicted expert ids carried by map_custom2 (nullptr for the plain map_custom op).
@@ -52,9 +54,6 @@ public:
     // n_expert_used when the prefill cross-layer prefetch is active (shared prefill bank
     // and a decode window).
     int routing_prediction_width(int64_t rows) const;
-    // The model graph hands the next layer's predicted expert ids here right before the
-    // current layer's build_moe_ffn. build_slot_ids_tensor consumes it (map_custom2).
-    void set_lookahead_pred(ggml_tensor * pred_ids);
     // For a layer without routed experts (a leading dense layer) whose next layer has them:
     // a CPU op that hands `pred` (the next layer's predicted ids) to lookahead prefetch.
     ggml_tensor * build_lookahead_only(ggml_context * ctx, ggml_tensor * pred, int target_layer);

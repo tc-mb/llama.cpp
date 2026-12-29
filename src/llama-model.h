@@ -1035,7 +1035,7 @@ struct llama_model {
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;
 
-    // The LES slot tensors belong to the model, but their mappings belong to one context.
+    // Only one context can use the model's LES slot bank and mapping at a time.
     mutable std::atomic_flag moe_slot_bank_in_use = ATOMIC_FLAG_INIT;
 
     // statically allocated context for assigning
@@ -1084,6 +1084,7 @@ struct llama_model {
 
     // LES slot runtime: true when the model was loaded with --moe-slot-bank
     bool moe_slot_bank_enabled() const;
+    std::shared_ptr<llama_moe_slot_runtime> acquire_moe_slots() const;
     int32_t moe_slot_bank_size() const;
     int32_t moe_experts_layer_count() const;
     // entry of a routed tensor in the LES expert layout (tolerates the ".dec" suffix of a

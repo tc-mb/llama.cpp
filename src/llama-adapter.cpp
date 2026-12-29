@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
+#include "llama-moe-experts.h"
 
 #include <map>
 #include <cassert>
@@ -138,7 +139,9 @@ bool llama_adapter_cvec::apply(
 // lora
 
 llama_adapter_lora_weight * llama_adapter_lora::get_weight(ggml_tensor * w) {
-    const std::string name(w->name);
+    // LES decode views share the adapter of the original routed tensor.
+    const auto * entry = model && w->view_src ? model->moe_experts_entry(w->name) : nullptr;
+    const std::string name = entry ? entry->tensor_name : w->name;
 
     const auto pos = ab_map.find(name);
     if (pos != ab_map.end()) {
@@ -373,8 +376,10 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
             if (w.a->ne[1] != w.b->ne[0]) {
                 throw std::runtime_error("lora_a tensor is not transposed (hint: adapter from \"finetune\" example is no longer supported)");
             }
-            // the expert ids of the base tensor are reused for the lora tensors, see build_lora_mm_id()
-            if (model_tensor->ne[2] != w.a->ne[2] || model_tensor->ne[2] != w.b->ne[2]) {
+            // An LES view's ne[2] is its slot capacity. LoRA keeps all logical experts.
+            const auto * entry = model.moe_experts_entry(name.c_str());
+            const int64_t n_expert = entry ? entry->expert_count : model_tensor->ne[2];
+            if (n_expert != w.a->ne[2] || n_expert != w.b->ne[2]) {
                 throw std::runtime_error("tensor '" + name + "' has incorrect expert count (hint: maybe wrong base model?)");
             }
         }

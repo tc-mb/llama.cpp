@@ -2,10 +2,15 @@
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-moe-experts.h"
+#include "llama-moe-slot.h"
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <cstring>
+#include <map>
+#include <utility>
 
 // BF16 activations: the hc residual, the hc mixers and the blocks run in the activation type
 // the gates and the state of the gated delta net, the QSA selection and PLE run in F32
@@ -220,6 +225,113 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     const int trunk_flags = nf.trunk;
     const int mtp_flags   = nf.mtp;
 
+    const int64_t dec_c = moe_decode_window();
+    const int64_t k_pf  = moe_prefetch_slots();
+    const std::vector<int32_t> layer_c = moe_layer_windows();
+    const bool dec_enabled = dec_c > 0 && !layer_c.empty();
+    const int64_t prefill_cap = moe_slot_bank_size();
+
+    const llm_tensor fam_ids[4] = {
+        LLM_TENSOR_FFN_GATE_UP_EXPS, LLM_TENSOR_FFN_GATE_EXPS,
+        LLM_TENSOR_FFN_UP_EXPS,      LLM_TENSOR_FFN_DOWN_EXPS,
+    };
+    // Q4_0 and Q4_K can have the same stride but require different kernels.
+    std::map<std::pair<ggml_type, size_t>, std::vector<int>> groups[4];
+    std::vector<int64_t> widths(n_layer_all, 0);
+    if (moe_slot_bank_enabled()) {
+        size_t routed = 0;
+        for (int il = 0; il < (int) n_layer_all; ++il) {
+            if ((il < n_layer ? trunk_flags : mtp_flags) & TENSOR_SKIP) {
+                continue;
+            }
+            bool active = false;
+            for (int fi = 0; fi < 4; ++fi) {
+                const auto * e = moe_experts_entry(tn(fam_ids[fi], "weight", il).str().c_str());
+                if (e) {
+                    groups[fi][{e->type, e->bytes_per_expert}].push_back(il);
+                    active = true;
+                }
+            }
+            // Like the slot runtime, index overrides by active routed layer, not block id.
+            if (active && dec_enabled) {
+                widths[il] = layer_c.at(routed++) + k_pf;
+            }
+        }
+    }
+
+    std::map<std::string, int64_t> group_slots;
+    for (int fi = 0; fi < 4; ++fi) {
+        for (const auto & kv : groups[fi]) {
+            int64_t total = 0;
+            for (int il : kv.second) {
+                total += widths[il];
+            }
+            // Only the base tensor owns the decode windows for the group.
+            group_slots[tn(fam_ids[fi], "weight", kv.second.front()).str()] = prefill_cap + total;
+        }
+    }
+    auto slots_for = [&](const LLM_TN_IMPL & name) -> int64_t {
+        const auto it = group_slots.find(name.str());
+        return it == group_slots.end() ? prefill_cap : it->second;
+    };
+
+    auto create_routed_tensor = [&](const LLM_TN_IMPL & tensor_name,
+                                    const std::initializer_list<int64_t> & dims,
+                                    int flags) -> ggml_tensor * {
+        if (!moe_slot_bank_enabled()) {
+            return create_tensor(tensor_name, dims, flags);
+        }
+
+        const bool required = !(flags & TENSOR_NOT_REQUIRED);
+        ggml_tensor * tensor = create_tensor_own_alloc(ml, tensor_name, dims, flags | TENSOR_NOT_REQUIRED);
+        if (flags & TENSOR_SKIP) {
+            return nullptr;
+        }
+
+        const auto * entry = moe_experts_entry(tensor_name.str().c_str());
+        if (!tensor && entry) {
+            tensor = create_expert_tensor_from_manifest(ml, tensor_name, dims, entry->type);
+        }
+        if (!tensor) {
+            if (required) {
+                throw std::runtime_error(format(
+                    "routed tensor '%s' is in neither the GGUF nor the MoE experts",
+                    tensor_name.str().c_str()));
+            }
+            return tensor;
+        }
+        if (!entry) {
+            throw std::runtime_error(format(
+                "MoE experts is missing routed tensor '%s'", tensor_name.str().c_str()));
+        }
+        if (ggml_nbytes(tensor) != entry->bytes_per_expert * (size_t) n_expert) {
+            throw std::runtime_error(format(
+                "expert tensor '%s' byte size mismatch: tensor=%zu experts=%zu",
+                tensor_name.str().c_str(), ggml_nbytes(tensor),
+                entry->bytes_per_expert * (size_t) n_expert));
+        }
+        ml.virtualize_expert_tensor(tensor, n_expert, slots_for(tensor_name),
+                                    entry->type, entry->bytes_per_expert);
+        return tensor;
+    };
+
+    auto create_routed_gate_up = [&](llama_layer & layer, int il, int64_t n_ff_exp, int flags) {
+        layer.ffn_gate_up_exps = create_routed_tensor(
+            tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", il),
+            { n_embd, n_ff_exp * 2, n_expert },
+            TENSOR_NOT_REQUIRED | flags);
+        if (!layer.ffn_gate_up_exps) {
+            layer.ffn_gate_exps = create_routed_tensor(
+                tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", il),
+                { n_embd, n_ff_exp, n_expert },
+                flags);
+            layer.ffn_up_exps = create_routed_tensor(
+                tn(LLM_TENSOR_FFN_UP_EXPS, "weight", il),
+                { n_embd, n_ff_exp, n_expert },
+                flags);
+        }
+    };
+
     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
 
     // there is no output_norm: the final hyper-connection mixer carries it
@@ -345,8 +457,9 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         }
 
         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
-        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
-        create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
+        layer.ffn_down_exps = create_routed_tensor(
+            tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
+        create_routed_gate_up(layer, il, n_ff_exp, flags);
 
         layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
         layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", il), { n_embd, n_ff_shexp }, flags);
@@ -370,6 +483,69 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         nextn.hc_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_NORM, "weight", il), { n_embd, hc }, mtp_flags | TENSOR_ALLOW_RESHAPE);
         nextn.hc_head_down = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_DOWN, "weight", il), { hc_dim, hc_lr }, mtp_flags);
         nextn.hc_head_up   = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_UP,   "weight", il), { hc_lr, hc_dim }, mtp_flags);
+    }
+
+    if (moe_slot_bank_enabled()) {
+        struct fam_t {
+            ggml_tensor * llama_layer::* pf;
+            ggml_tensor * llama_layer::* pf_dec;
+        };
+        const fam_t fams[4] = {
+            { &llama_layer::ffn_gate_up_exps, &llama_layer::ffn_gate_up_exps_dec },
+            { &llama_layer::ffn_gate_exps,    &llama_layer::ffn_gate_exps_dec    },
+            { &llama_layer::ffn_up_exps,      &llama_layer::ffn_up_exps_dec      },
+            { &llama_layer::ffn_down_exps,    &llama_layer::ffn_down_exps_dec    },
+        };
+
+        size_t resident = 0;
+        int n_grp = 0;
+        int n_win = 0;
+        for (int fi = 0; fi < 4; ++fi) {
+            for (const auto & kv : groups[fi]) {
+                const std::vector<int> & members = kv.second;
+                if (members.empty()) {
+                    continue;
+                }
+                ggml_tensor * base = layers[members.front()].*fams[fi].pf;
+                const size_t stride = kv.first.second;
+                if (!base || base->type != kv.first.first || !stride || base->nb[2] != stride) {
+                    throw std::runtime_error(format("invalid MoE group base at layer %d", members.front()));
+                }
+                resident += ggml_nbytes(base);
+                n_grp++;
+
+                int64_t off = prefill_cap;
+                for (int il : members) {
+                    auto & L = layers[il];
+                    ggml_tensor * t = L.*fams[fi].pf;
+                    if (!t || t->type != base->type || t->nb[1] != base->nb[1] || t->nb[2] != stride) {
+                        throw std::runtime_error(format("incompatible MoE slot layout at layer %d", il));
+                    }
+                    const std::string orig = ggml_get_name(t);
+                    if (t == base) {
+                        ggml_set_name(base, (orig + ".base").c_str());
+                    } else {
+                        ml.alias_expert_slot_tensor(t, base);
+                    }
+                    L.*fams[fi].pf = ml.window_expert_slot_tensor(
+                        orig.c_str(), base, 0, prefill_cap, stride);
+                    n_win++;
+                    if (dec_enabled) {
+                        L.*fams[fi].pf_dec = ml.window_expert_slot_tensor(
+                            (orig + ".dec").c_str(), base, off, widths[il], stride);
+                        off += widths[il];
+                    }
+                }
+            }
+        }
+
+        LLAMA_LOG_INFO(
+                "%s: MoE slot bank %d groups (family x quant), %.2f MiB resident; %d prefill windows%s\n",
+                __func__, n_grp, resident / 1024.0 / 1024.0, n_win,
+                dec_enabled ? format(", %d decode windows (c=%d, layer widths %s)",
+                                     n_win, (int) dec_c,
+                                     std::getenv("LLAMA_MOE_LAYER_WINDOWS") ? "on" : "off").c_str()
+                            : " (no decode windows)");
     }
 }
 
@@ -568,6 +744,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    const int prediction_gate = moe_slots != nullptr ? moe_slots->routing_prediction_width(ubatch.n_tokens) : 0;
+
     // the wide residual starts as hc identical copies of the embedding, in the activation type
     ggml_tensor * res_hc = ggml_repeat_4d(ctx0,
             ggml_reshape_3d(ctx0, qwen4exp_to_type(ctx0, inpL, cparams.act_type), n_embd, 1, n_tokens),
@@ -631,6 +809,17 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 model.layers[il].hc_ffn_down_inject,
                 il);
         cur = ffn_mix.cur;
+
+        // predict the next layer's experts from this layer's FFN input; the real routing is unchanged
+        ggml_tensor * lookahead_next = nullptr;
+        if (prediction_gate > 0 && il + 1 < n_layer && moe_slots->uses_layer(il + 1)) {
+            ggml_tensor * logits = build_lora_mm(model.layers[il + 1].ffn_gate_inp, cur);
+            cb(logits, "prefetch_router_logits", il);
+            lookahead_next = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, logits, prediction_gate));
+            cb(lookahead_next, "prefetch_topk", il);
+            ggml_build_forward_expand(gf, lookahead_next);
+        }
+        moe_lookahead_pred = lookahead_next;
 
         cur = build_layer_ffn(cur, il);
         cb(cur, "ffn_out", il);
@@ -1612,18 +1801,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         return cur;
     }
 
+    const auto & L = model.layers[il];
+    ggml_tensor * p_up   = moe_decode_phase && L.ffn_up_exps_dec      ? L.ffn_up_exps_dec      : L.ffn_up_exps;
+    ggml_tensor * p_gate = moe_decode_phase && L.ffn_gate_exps_dec    ? L.ffn_gate_exps_dec    : L.ffn_gate_exps;
+    ggml_tensor * p_down = moe_decode_phase && L.ffn_down_exps_dec    ? L.ffn_down_exps_dec    : L.ffn_down_exps;
+    ggml_tensor * p_gu   = moe_decode_phase && L.ffn_gate_up_exps_dec ? L.ffn_gate_up_exps_dec : L.ffn_gate_up_exps;
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
-            model.layers[il].ffn_gate_inp,
-            model.layers[il].ffn_up_exps,
-            model.layers[il].ffn_gate_exps,
-            model.layers[il].ffn_down_exps,
+            L.ffn_gate_inp,
+            p_up,
+            p_gate,
+            p_down,
             nullptr,
             n_expert, n_expert_used,
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            nullptr, model.layers[il].ffn_gate_up_exps);
+            nullptr, p_gu);
     cb(moe_out, "ffn_moe_out", il);
 
     // shared experts, as in the Qwen3Next reference
