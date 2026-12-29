@@ -7,6 +7,7 @@
 #include "llama-memory.h"
 #include "llama-vocab.h"
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <string>
@@ -1033,6 +1034,9 @@ struct llama_model {
 
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;
+
+    // The LES slot tensors belong to the model, but their mappings belong to one context.
+    mutable std::atomic_flag moe_slot_bank_in_use = ATOMIC_FLAG_INIT;
 
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;

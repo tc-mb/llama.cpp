@@ -25,7 +25,6 @@
 #include <unordered_map>
 #include <vector>
 
-
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
@@ -353,8 +352,13 @@ struct lookahead_expert_prefetch {
             read_n = depth;
         }
         enabled = true;
-        th = std::thread([this]() { worker(); });
         moe_log("lookahead-prefetch: on depth=%d read=%d window=on", (int) depth, (int) read_n);
+    }
+
+    void start() {
+        if (enabled) {
+            th = std::thread([this]() { worker(); });
+        }
     }
 
     void stop() {
@@ -632,6 +636,24 @@ public:
         std::mutex mutex;
     };
 
+    struct bank_guard {
+        std::atomic_flag & in_use;
+
+        explicit bank_guard(std::atomic_flag & flag) : in_use(flag) {
+            if (in_use.test_and_set(std::memory_order_acquire)) {
+                throw std::runtime_error("only one context at a time can use a model with --moe-slot-bank");
+            }
+        }
+
+        bank_guard(const bank_guard &) = delete;
+        bank_guard & operator=(const bank_guard &) = delete;
+
+        ~bank_guard() {
+            in_use.clear(std::memory_order_release);
+        }
+    };
+
+    bank_guard bank_owner;
     const llama_model & model;
     const int32_t n_expert;
     const int32_t n_slots;
@@ -739,6 +761,7 @@ public:
     std::mutex fd_mutex;
 
     explicit impl(const llama_model & model) :
+        bank_owner(model.moe_slot_bank_in_use),
         model(model),
         n_expert((int32_t) model.hparams.n_expert),
         n_slots(model.moe_slot_bank_size()),
@@ -915,6 +938,8 @@ public:
                         (int) promote_budget, (double) mib);
             }
         }
+        // Start the worker only after all allocations and binding checks succeed.
+        lookahead.start();
     }
 
     ~impl() {
@@ -2028,14 +2053,22 @@ public:
         if (n <= 0) {
             return total;
         }
-        main_io_active.fetch_add(1, std::memory_order_relaxed);
-        install_timing t_total;
+        struct io_guard {
+            std::atomic<int> & active;
+
+            explicit io_guard(std::atomic<int> & counter) : active(counter) {
+                active.fetch_add(1, std::memory_order_relaxed);
+            }
+
+            ~io_guard() {
+                active.fetch_sub(1, std::memory_order_relaxed);
+            }
+        } guard(main_io_active);
+
         if (n <= kLesIoChunk) {
             // common decode/prefill case: the whole pending list fits in one wave, pass it
             // straight through instead of copying it into a temporary vector every layer
-            t_total = install_packed_wave(state, pending, les_io_threads(), window_mode);
-            main_io_active.fetch_sub(1, std::memory_order_relaxed);
-            return t_total;
+            return install_packed_wave(state, pending, les_io_threads(), window_mode);
         }
         for (int offset = 0; offset < n; offset += kLesIoChunk) {
             const int n_wave = std::min(kLesIoChunk, n - offset);
@@ -2051,7 +2084,6 @@ public:
             total.wincopy_bytes += t.wincopy_bytes;
             total.bytes += t.bytes;
         }
-        main_io_active.fetch_sub(1, std::memory_order_relaxed);
         return total;
     }
 
@@ -2579,8 +2611,7 @@ void llama_moe_slot_runtime::process(
     } else {
         p.prefill_target = -1;
     }
-    // reuse_windows: single-context runtime, the decode window is always exclusive (see
-    // LES-BIGPR-PROGRESS.md for the pending multi-context window_users check)
+    // This runtime owns the model's slot bank and decode windows.
     const bool reuse_windows = p.decode_window > 0;
     const bool separate_prefill = reuse_windows && !window_mode && p.pf_k < 2;
     const bool predict_prefill = separate_prefill && p.lookahead.enabled && p.lookahead.read_n > 0;
