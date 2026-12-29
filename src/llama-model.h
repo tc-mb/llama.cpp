@@ -18,6 +18,7 @@ struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
 struct llama_model;
+struct llama_moe_experts_entry;
 
 // available models
 enum llm_type {
@@ -370,6 +371,12 @@ struct llama_layer {
     struct ggml_tensor * ffn_down_exps     = nullptr;
     struct ggml_tensor * ffn_up_exps       = nullptr;
     struct ggml_tensor * ffn_gate_up_exps  = nullptr;
+    // LES decode window views: one per layer, offset after the shared prefill region,
+    // ne[2] = c_layer + prefetch slots (small, so every layer has its own slot space)
+    struct ggml_tensor * ffn_gate_exps_dec    = nullptr;
+    struct ggml_tensor * ffn_down_exps_dec    = nullptr;
+    struct ggml_tensor * ffn_up_exps_dec      = nullptr;
+    struct ggml_tensor * ffn_gate_up_exps_dec = nullptr;
     struct ggml_tensor * ffn_gate_inp_b    = nullptr;
     struct ggml_tensor * ffn_gate_exps_b   = nullptr;
     struct ggml_tensor * ffn_down_exps_b   = nullptr;
@@ -1067,6 +1074,32 @@ struct llama_model {
     ggml_backend_dev_t dev_layer(int il) const;
     ggml_backend_dev_t dev_output() const;
 
+    // LES packed expert layout: the entry of a routed tensor when the experts are
+    // mapped in place (no slot bank), nullptr otherwise
+    const llama_moe_experts_entry * moe_packed_entry(const char * tensor_name) const;
+
+    // LES slot runtime: true when the model was loaded with --moe-slot-bank
+    bool moe_slot_bank_enabled() const;
+    int32_t moe_slot_bank_size() const;
+    int32_t moe_experts_layer_count() const;
+    // entry of a routed tensor in the LES expert layout (tolerates the ".dec" suffix of a
+    // decode window view), nullptr when the model has no expert layout
+    const llama_moe_experts_entry * moe_experts_entry(const char * tensor_name) const;
+
+    // LES decode window: slots per layer that survive across steps (0 = off).
+    // Single source of truth for both the model tensor layout and the slot runtime.
+    int32_t moe_decode_window() const;
+    // LES prefill-resident writeback: experts per layer copied from the prefill slots
+    // into the layer's decode window after each prefill layer (0 = off).
+    int32_t moe_prefill_resident() const;
+    // Per-layer cache widths, indexed by routed-layer ordinal (dense layers skipped).
+    // Uniform moe_decode_window() unless LLAMA_MOE_LAYER_WINDOWS overrides some layers.
+    std::vector<int32_t> moe_layer_windows() const;
+    int32_t moe_layer_windows_total() const;
+    // Prefetch staging slots per layer (K). Must match the slot runtime's lookahead depth
+    // so every `.dec` tensor is decode_window + moe_prefetch_slots() slots wide.
+    int32_t moe_prefetch_slots() const;
+
     ggml_backend_buffer_type_t select_buft(int il) const;
 
     bool has_tensor_overrides() const;
@@ -1166,6 +1199,22 @@ struct llama_model_base : public llama_model {
 
     // convenience overload of create_tensor that doesn't require llama_model_loader
     ggml_tensor * create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+
+    // LES packed expert layout: a strided view of one routed tensor family into the
+    // layer's mapped carrier tensor
+    ggml_tensor * create_packed_expert_view(llama_model_loader & ml, const LLM_TN_IMPL & tn,
+            const std::initializer_list<int64_t> & ne, const llama_moe_experts_entry & entry);
+
+    // Create a tensor whose content is NOT provided by the model file (MoE expert slots filled
+    // by the slot runtime at run time). It is allocated on an alloc-only buffer type of the
+    // layer's device, so the mmap path of load_tensors() does not wrap it into the file mapping.
+    ggml_tensor * create_tensor_own_alloc(llama_model_loader & ml, const LLM_TN_IMPL & tn,
+            const std::initializer_list<int64_t> & ne, int flags);
+
+    // Synthesize a routed expert tensor that is absent from the GGUF (the LES packed layout
+    // stores the expert bytes in the per-layer carrier tensor) from the layout entry's type.
+    ggml_tensor * create_expert_tensor_from_manifest(llama_model_loader & ml, const LLM_TN_IMPL & tn,
+            const std::initializer_list<int64_t> & ne, ggml_type type);
 
     // helper: try merged gate_up_exps first, fall back to separate gate and up
     void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,

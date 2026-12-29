@@ -1,0 +1,71 @@
+#pragma once
+
+#include "ggml.h"
+
+#include <cstdint>
+#include <memory>
+
+struct llama_model;
+
+// LES (Lookahead Expert Scheduling) MoE slot runtime.
+//
+// Streams routed expert weights from the packed expert region of an LES model file into
+// host-addressable MoE expert slot tensors. One preadv reads the contiguous gate|up|down
+// bytes of an expert directly into the slot tensors, with no staging copy.
+class llama_moe_slot_runtime {
+public:
+    explicit llama_moe_slot_runtime(const llama_model & model);
+    ~llama_moe_slot_runtime();
+
+    llama_moe_slot_runtime(const llama_moe_slot_runtime &) = delete;
+    llama_moe_slot_runtime & operator=(const llama_moe_slot_runtime &) = delete;
+
+    // true if the layer has routed experts managed by this runtime
+    bool uses_layer(int layer) const;
+
+    // Wrap the expert ids tensor with a CPU custom op that maps expert ids to slot ids and
+    // installs the missing experts before the matmul runs.
+    ggml_tensor * build_slot_ids_tensor(ggml_context * ctx, ggml_tensor * expert_ids, int layer);
+
+    // Called by the custom op during graph execution. `lookahead_pred` is the next layer's
+    // predicted expert ids carried by map_custom2 (nullptr for the plain map_custom op).
+    void process(int layer, const ggml_tensor * expert_ids, ggml_tensor * slot_ids,
+                 const ggml_tensor * lookahead_pred = nullptr);
+
+    // Accumulate the time spent in process() (inside the custom op).
+    void add_process_ns(int64_t ns);
+
+    // Per-layer decode window width (cache slots, 0 = disabled).
+    int decode_window() const;
+    // During decode, use the shared bank instead of this layer's window.
+    bool decode_uses_bank(int layer) const;
+    // Largest ubatch token count the decode window serves (1 = single-token decode only).
+    // The graph phase (moe_decode_phase) and the runtime window_mode use this same value.
+    int window_max_rows() const;
+
+    // Next-layer lookahead prefetch (decode only, requires the decode window).
+    bool lookahead_prefetch_enabled() const;
+    // 0 = off; 1..16 = predicted experts per layer (same value as the `.dec` width K).
+    int lookahead_prefetch_depth() const;
+    // Prediction graph width for a ubatch of `rows` tokens: 0 = do not build the prediction
+    // subgraph. rows == 1 returns the lookahead depth (decode); rows > 1 returns
+    // n_expert_used when the prefill cross-layer prefetch is active (shared prefill bank
+    // and a decode window).
+    int routing_prediction_width(int64_t rows) const;
+    // The model graph hands the next layer's predicted expert ids here right before the
+    // current layer's build_moe_ffn. build_slot_ids_tensor consumes it (map_custom2).
+    void set_lookahead_pred(ggml_tensor * pred_ids);
+    // For a layer without routed experts (a leading dense layer) whose next layer has them:
+    // a CPU op that hands `pred` (the next layer's predicted ids) to lookahead prefetch.
+    ggml_tensor * build_lookahead_only(ggml_context * ctx, ggml_tensor * pred, int target_layer);
+
+private:
+    static void map_custom(ggml_tensor * dst, const ggml_tensor * src, int ith, int nth, void * userdata);
+    static void map_custom_lookahead(ggml_tensor * dst, const ggml_tensor * a, const ggml_tensor * b,
+                                     int ith, int nth, void * userdata);
+    static void map_custom_lookahead_only(ggml_tensor * dst, const ggml_tensor * pred,
+                                          int ith, int nth, void * userdata);
+
+    class impl;
+    std::unique_ptr<impl> pimpl;
+};
