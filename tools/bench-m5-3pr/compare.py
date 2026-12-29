@@ -1,0 +1,238 @@
+"""M5 single-budget comparison. Reuse the frozen driver for pressure, I/O and timing only."""
+import argparse
+import fcntl
+import json
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path.home() / "experiments"
+HARNESS = ROOT / "les-harness23-1229"
+SUPPORT = HARNESS / "Comni/bench/les-m5-direct"
+OLD = "fbd90035596f5a6443a227466c0f2c8f10130f2c"
+if subprocess.check_output(["git", "-C", str(HARNESS), "rev-parse", "HEAD"], text=True).strip() != OLD:
+    raise RuntimeError("different support code")
+if subprocess.check_output(["git", "-C", str(HARNESS), "status", "--porcelain"]):
+    raise RuntimeError("dirty support code")
+sys.path.insert(0, str(SUPPORT))
+import run as bench
+from run import check, read, sha, now
+from tiers import plan, start, dump, CASES, MANIFEST
+
+REVISIONS = {
+    "official": "e7cf044795a45a80a7882f2399a462ab7135e521",
+    "combined": "f28db015ac04c57ecf2be3aef7de5a6b27c4f70c",
+    "les": "ff731d13cab3397af4a14967f67c5414a4ec6de7",
+    "les3": "f7de62fe4548d6c04cf1d7367c3928df6c4ca66a",
+}
+# Each set of four orders balances position and the preceding process.
+ORDERS = ((0, 1, 3, 2), (1, 2, 0, 3), (2, 3, 1, 0), (3, 0, 2, 1))
+ENTRY = plan(4096)
+
+
+def blocks():
+    for i, case in enumerate(CASES):
+        for r in range(6):
+            order = ORDERS[(r - 1 + i) % 4] if r else (0, 1, 2, 3)
+            yield case, r, tuple(list(REVISIONS)[j] for j in order)
+
+
+def validate(log, arm, case):
+    les = arm.startswith('les')
+    for marker in ('MTL0 (Apple M5)', 'offloaded 41/41', 'n_threads = 4 (n_threads_batch = 4)',
+                   'MTL : EMBED_LIBRARY = 1'):
+        check(marker in log, 'missing ' + marker)
+    check(not re.search(r'fallback to shared bank|F_NOCACHE .*failed|failed to set F_NOCACHE|out of memory|'
+                        r'OPENMP = 1|libomp\.dylib|MTL0_Private|use shared buffers\s*=\s*false|'
+                        r'MoE host cache size =|fallback experts =|early commits =|decode-profile:', log, re.I),
+          'unexpected path')
+    times = re.findall(r'common_perf_print:\s+(?:prompt )?eval time\s*=\s*([\d.]+) ms /\s*(\d+) (?:tokens|runs)', log)
+    check(len(times) == 2 and [int(n) for _, n in times] == [CASES[case], 127], 'invalid eval counts')
+    pp, tg = [1000*int(n)/float(ms) for ms,n in times]
+    result = dict(pp=pp, tg=tg, tokens=CASES[case], steps=127, prefill_ms=float(times[0][0]),
+                  decode_ms=float(times[1][0]),
+                  load_ms=float(re.search(r'common_perf_print:\s+load time\s*=\s*([\d.]+) ms', log)[1]))
+    if not les:
+        check(not re.search(r'direct I/O read failed|disabled after a failed read|no direct I/O for|no pinned buffer for|'
+                            r'direct I/O is not used|MoE cache budget is too small|lookahead-prefetch:|pack_layers=', log, re.I),
+              'direct I/O fallback or LES active')
+        direct = '8 threads, direct to device (2 MiB chunks)'
+        staged = '8 threads, 32 pinned slots of 2 MiB per device'
+        check((direct in log) == (arm == 'combined') and (staged in log) == (arm == 'official'), 'reader path')
+        for marker in ('direct I/O on (LLAMA_MOE_CACHE_DIRECT_IO)', 'reading the uploaded experts with direct I/O',
+                       '18600.00 MiB of host experts', '0% of the misses on the CPU'):
+            check(marker in log, 'missing '+marker)
+        cache = re.search(r'MTL0 MoE cache size =\s*([\d.]+) MiB', log)
+        warm = re.search(r'populated (\d+)/(\d+) MoE cache slots', log)
+        amount = re.search(r'llama_moe_cache: direct I/O: ([\d.]+) MiB read', log)
+        info = re.search(r'ubatch <= 8: hits = (\d+), misses = (\d+) \(0 on the CPU\), hit rate = ([\d.]+)%', log)
+        check(warm and warm[1] == warm[2] and int(warm[1]) > 0 and amount and float(amount[1]) > 0 and info and cache,
+              'cache inactive')
+        result.update(mib=float(cache[1]), mc_slots=int(warm[1]), mc_hits=int(info[1]), mc_misses=int(info[2]),
+                      mc_hit_pct=float(info[3]), mc_read_mib=float(amount[1]), reader='direct' if arm=='combined' else 'staged')
+    else:
+        check('MoE cache size =' not in log and 'moe_cache_reader:' not in log, 'cache conflict')
+        prefix = ' '.join(f'{i}:{w+8}' for i, w in enumerate(ENTRY['widths'][:6]))
+        for marker in ('bypass (F_NOCACHE=1)', 'pack_layers=40/40 bank=256', 'preadv=on',
+                       '40 layers bound decode tensors', 'on cache=39 + prefetch=8 slots/layer (unified LRU)',
+                       'prefill-resident: on up to 32 ', 'lookahead-prefetch: on depth=8 read=8 window=on',
+                       'layer widths on)', 'per-layer widths on', '(first MoE layers ' + prefix + ' '):
+            check(marker in log, 'missing ' + marker)
+        slot = re.search(r'MoE slot bank .*? ([\d.]+) MiB resident; .*?decode windows \(c=(\d+),', log)
+        look = re.search(r'lookahead-prefetch: armed=[^\n]+', log)
+        bank = re.search(r'decode-bank-l0: hits=(\d+) loads=(\d+)', log)
+        total = re.search(r'total\[final\]: miss=(\d+) bytes=([\d.]+) MiB pread=(\d+)ms', log)
+        adapt = re.search(r'decode-adapt: busy=(\d+) idle=(\d+)', log)
+        boosts = re.search(r'decode-reuse: boosted=(\d+)', log)
+        check(slot and int(slot[2]) == 39 and look and bank and int(bank[1]) > 0 and total, 'LES counters')
+        check(adapt and boosts and int(adapt[1]) and int(boosts[1]), 'inactive LES optimizations')
+        counters = {k:int(v) for k,v in re.findall(r'(\w+)=(\d+)', look[0])}
+        check(counters['published'] > 0 and counters['pf_used'] > 0, 'no consumed prefetch')
+        result.update(mib=float(slot[1]), bank_hits=int(bank[1]), bank_loads=int(bank[2]), les_read_mib=float(total[2]),
+                      main_miss=counters['miss_pred']+counters['miss_unpred'], busy=int(adapt[1]), idle=int(adapt[2]),
+                      boosts=int(boosts[1]), reader='les', **counters)
+    check(abs(result['mib'] - ENTRY['les' if les else 'official']) < 0.006, 'unexpected allocation')
+    return result
+
+
+def launch(args, folder, case, r, arm, initial):
+    les = arm.startswith('les')
+    entry = ENTRY
+    bin_dir = (args.coverage or args.build)/arm/'build/bin'
+    exe = bin_dir/'llama-completion'
+    model = args.models/(bench.PACKED if les else bench.ORIGINAL)
+    prompt = args.inputs/(case+'.txt')
+    target = args.manifest['expected'][case]
+    check(sha(prompt) == args.manifest['input'][prompt.name], 'prompt changed')
+    cmd = [f'DYLD_LIBRARY_PATH={bin_dir}', 'DYLD_PRINT_LIBRARIES=1', 'GGML_METAL_SHARED_BUFFERS_ENABLE=1']
+    if args.coverage:
+        cmd += [f'LLVM_PROFILE_FILE={folder}/paths-%m.profraw']
+    if les:
+        env = ','.join(f'{i}:{w}' for i, w in enumerate(entry['widths']))
+        cmd += ['LLAMA_MOE_F_NOCACHE=1', 'LLAMA_MOE_IO_PRIORITY=1', 'LLAMA_MOE_ADAPT_READ=1',
+                'LLAMA_MOE_RETAIN_REUSE=1', 'LLAMA_MOE_LAYER_WINDOWS='+env]
+    else:
+        cmd += ['LLAMA_MOE_CACHE_DIRECT_IO=1']
+    cmd += [str(exe), '-m', str(model), '-f', str(prompt), '-no-cnv', '-n', '128', '--ignore-eos',
+            '--temp', '0', '-s', '42', '--fit', 'off', '-c', '8192' if case=='long_4k' else '4096',
+            '-b', '512', '-ub', '512', '-t', '4', '-tb', '4', '-ngl', '99', '--perf', '-lv', '4', '-nr']
+    if les:
+        cmd += ['--moe-slot-bank', '256', '--moe-decode-window', '39', '--moe-prefill-resident', '32']
+    else:
+        cmd += ['-cmoe', '-lm', 'mmap', '--moe-cache-mib', '4096',
+                '--moe-cache-cpu-share', '0', '--moe-cache-host-mib', '0']
+    meta = dict(revision=REVISIONS[arm], arm=arm, case=case, round=r, plan=entry, expected=target,
+                input_hash=sha(prompt), binary=sha(exe), library=sha(bin_dir/'libllama.dylib'),
+                cpu=sha(bin_dir/'libggml-cpu.dylib'), metal=sha(bin_dir/'libggml-metal.dylib'))
+    meta['cache'] = bench.prepare_cache(args, folder, arm, True, initial)
+    result = bench.measure(folder, arm, cmd, initial, meta, limit=entry['limit'])
+    result['post_cache'] = bench.cache_action(args, 'inspect')
+    bench.guard(bench.memory(), initial)
+    check(result['sha'] == target, 'output differs from frozen reference '+case+' '+arm)
+    log = (folder/(arm+'.log')).read_text(errors='replace')
+    for part in ('llama-completion', 'libllama.', 'libggml-metal.', 'libggml-cpu.', 'libllama-completion-impl.'):
+        check(str(bin_dir/part) in log, 'unexpected path '+part)
+    check(meta['library'] == sha(bin_dir/'libllama.dylib'), 'libraries')
+    perf = (folder/(arm+'.time')).read_text()
+    result['rss'] = int(re.search(r'(\d+)\s+maximum resident set size', perf)[1])/2**20
+    result['involuntary'] = int(re.search(r'(\d+)\s+involuntary context switches', perf)[1])
+    result['voluntary'] = int(re.search(r'(\d+)\s+voluntary context switches', perf)[1])
+    result['user_s'], result['sys_s'] = map(float, re.search(r'([\d.]+) user\s+([\d.]+) sys', perf).groups())
+    result.update(validate(log, arm, case))
+    result.update(case=case, arm=arm, round=r, budget=4096, limit=8192, diagnostic=bool(args.coverage))
+    dump(folder/(arm+'.json'), result)
+    print(now(), folder.name, arm, 'pp=%.2f tg=%.2f peak=%.1f rss=%.1f allocated=%.2f' %
+          tuple(result[k] for k in ('pp','tg','peak','rss','mib')), flush=True)
+    return result
+
+
+def run(args):
+    todo = [('t8', 0, ('combined',))] if args.coverage else list(blocks())
+    check(0 <= args.start < len(todo), 'start offset')
+    args.calibrations = 0
+    initial = start(args)
+    for index, (case, r, order) in enumerate(todo):
+        if index < args.start:
+            continue
+        for attempt in (1, 2, 3):
+            folder = args.output/f'{index:03d}.{case}.r{r}.4096.a{attempt}'
+            folder.mkdir()
+            print(now(), folder.name, order, flush=True)
+            try:
+                data = [launch(args, folder, case, r, arm, initial) for arm in order]
+                check(len({d['sha'] for d in data}) == 1, 'output mismatch')
+                sizes = [d['mib'] for d in data]
+                check(max(sizes) / min(sizes) < 1.01, 'allocation mismatch')
+            except bench.MemoryStop as e:
+                (folder/'pressure').write_text(str(e)+'\n')
+                print(now(), folder.name, e, flush=True)
+                if attempt == 3:
+                    raise
+                time.sleep(60)
+                initial = start(args)
+                continue
+            except Exception as e:
+                (folder/'error').write_text(str(e)+'\n')
+                raise
+            (folder/'complete').write_text(now()+'\n')
+            break
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('build', type=Path)
+    p.add_argument('output', type=Path)
+    p.add_argument('--coverage', type=Path)
+    p.add_argument('--start', type=int, default=0)
+    args = p.parse_args()
+    args.inputs = ROOT/'les-inputs-20261228'
+    args.models = ROOT/'models'
+    check(Path.cwd() == ROOT/'mc3-bench' and not read('git','status','--porcelain'), 'benchmark checkout')
+    check(read('sysctl','-n','machdep.cpu.brand_string') == 'Apple M5', 'wrong CPU')
+    check(read('sysctl','-n','hw.memsize') == '34359738368', 'wrong memory')
+    check((args.build/'exit-code').read_text().strip() == '0', 'incomplete build')
+    check(sha(args.inputs/'manifest.json') == MANIFEST, 'frozen inputs')
+    args.manifest = json.loads((args.inputs/'manifest.json').read_text())
+    args.files = bench.file_ids(args)
+    check([item[2] for item in args.files.values()] == [21166255008,21166682112], 'model sizes')
+    les = args.build/'les'
+    check('OK: 653 byte-identical' in (les/'verify.log').read_text(), 'weight verification')
+    for name, value in [('original','9ecf91e814d7e9adc64325b1b65f8628a9b1bb8da4f61a92869ca7489bfd888e'),
+                        ('packed','6eccf1164f72df2f0cc57fc5e794d5c459baeecac7dd6cbcda12637800d65598')]:
+        check((les/(name+'.sha256')).read_text().split()[0] == value, name+' checksum')
+    with (args.build/'active.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        args.helper = args.output/'cache-pages'
+        check(not args.helper.exists() and not (args.output/'metadata.json').exists(), 'use a new output directory')
+        builds = [(args.build, arm) for arm in REVISIONS]
+        if args.coverage:
+            check((args.coverage/'exit-code').read_text().strip() == '0', 'incomplete coverage build')
+            builds.append((args.coverage, 'combined'))
+        for root, arm in builds:
+            repo = ROOT/('mc3-'+arm)
+            d = root/arm
+            check((d/'revision').read_text().strip() == REVISIONS[arm] == read('git','-C',str(repo),'rev-parse','HEAD'),
+                  'revision '+arm)
+            check(not read('git','-C',str(repo),'status','--porcelain'), 'dirty runtime checkout')
+            subprocess.run(['shasum','-a','256','-c','binaries.sha256'],cwd=d,check=True)
+            config = (d/'build/CMakeCache.txt').read_text()
+            for key in ('CMAKE_BUILD_TYPE:STRING=Release', 'GGML_OPENMP_ENABLED:INTERNAL=OFF',
+                        'GGML_METAL:BOOL=ON', 'GGML_METAL_EMBED_LIBRARY:BOOL=ON'):
+                check(key in config, 'wrong build flag ' + key)
+            commands = (d/'build/compile_commands.json').read_text()
+            check('GGML_USE_OPENMP' not in commands and 'libomp.dylib' not in (d/'cpu-link.log').read_text(), 'OpenMP active')
+            check(('-fcoverage-mapping' in commands) == (root == args.coverage), 'profile mix-up')
+        subprocess.run(['/usr/bin/cc','-O2','-Wall','-Wextra','-Werror',str(SUPPORT/'cache-pages.c'),
+                        '-o',str(args.helper)], env=bench.CLEAN, check=True)
+        dump(args.output/'metadata.json', dict(start=args.start, build=str(args.build), manifest=MANIFEST,
+             harness=read('git','rev-parse','HEAD'), revisions=REVISIONS, files=args.files, cases=CASES,
+             budget=ENTRY, support=OLD, os=read('sw_vers','-productVersion'), coverage=str(args.coverage or ''),
+             cache_probe=sha(args.helper), time=now()))
+        run(args)
+        print(now(), 'COMPLETE', flush=True)
+
+
+if __name__ == '__main__':
+    main()
