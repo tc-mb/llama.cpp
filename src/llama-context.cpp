@@ -182,7 +182,6 @@ llama_context::llama_context(
     model(model),
     cvec(std::make_unique<llama_adapter_cvec>()),
     loras(std::make_unique<llama_adapter_loras>()),
-    moe_slots(model.moe_slot_bank_enabled() ? std::make_unique<llama_moe_slot_runtime>(model) : nullptr),
     // MTP uses the embd input for the hidden state
     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd(),
                 llm_arch_supports_mixed_batch(model.arch) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT)) {
@@ -709,6 +708,8 @@ llama_context::llama_context(
                 throw std::runtime_error("--moe-cache-mib cannot be combined with --moe-slot-bank (the official MoE cache and the LES slot runtime are mutually exclusive)");
             }
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_cache_host_size);
+        } else if (model.moe_slot_bank_enabled()) {
+            moe_slots = std::make_unique<llama_moe_slot_runtime>(model);
         } else if (llama_moe_cache::required(model)) {
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
@@ -3519,8 +3520,9 @@ uint32_t llama_context::graph_max_nodes() const {
     }
 
     // the MoE cache adds a lookup to each MoE layer, and a second expert path with a CPU share (up to ~16 tensors per layer),
-    // which the per-tensor estimates above do not cover for models with few tensors per layer
-    if (cparams.moe_cache_size > 0) {
+    // which the per-tensor estimates above do not cover for models with few tensors per layer.
+    // LES banks and their views also belong to the context, outside the model tensor count.
+    if (cparams.moe_cache_size > 0 || model.moe_slot_bank_enabled()) {
         res += 32u*model.hparams.n_layer_all;
     }
 
@@ -4855,6 +4857,11 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
     }
     if (moe_cache) {
         for (const auto & [buft, size] : moe_cache->memory_breakdown()) {
+            ret[buft].context += size;
+        }
+    }
+    if (moe_slots) {
+        for (const auto & [buft, size] : moe_slots->memory_breakdown()) {
             ret[buft].context += size;
         }
     }

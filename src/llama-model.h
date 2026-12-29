@@ -7,7 +7,6 @@
 #include "llama-memory.h"
 #include "llama-vocab.h"
 
-#include <atomic>
 #include <map>
 #include <memory>
 #include <string>
@@ -372,22 +371,10 @@ struct llama_layer {
     struct ggml_tensor * ffn_down_exps     = nullptr;
     struct ggml_tensor * ffn_up_exps       = nullptr;
     struct ggml_tensor * ffn_gate_up_exps  = nullptr;
-    // LES decode window views: one per layer, offset after the shared prefill region,
-    // ne[2] = c_layer + prefetch slots (small, so every layer has its own slot space)
-    struct ggml_tensor * ffn_gate_exps_dec    = nullptr;
-    struct ggml_tensor * ffn_down_exps_dec    = nullptr;
-    struct ggml_tensor * ffn_up_exps_dec      = nullptr;
-    struct ggml_tensor * ffn_gate_up_exps_dec = nullptr;
 
-    struct moe_projection {
-        ggml_tensor * llama_layer::* weight;
-        ggml_tensor * llama_layer::* window;
-    };
-    static constexpr moe_projection moe_projections[] = {
-        { &llama_layer::ffn_gate_up_exps, &llama_layer::ffn_gate_up_exps_dec },
-        { &llama_layer::ffn_gate_exps,    &llama_layer::ffn_gate_exps_dec    },
-        { &llama_layer::ffn_up_exps,      &llama_layer::ffn_up_exps_dec      },
-        { &llama_layer::ffn_down_exps,    &llama_layer::ffn_down_exps_dec    },
+    static constexpr ggml_tensor * llama_layer::* moe_projections[] = {
+        &llama_layer::ffn_gate_up_exps, &llama_layer::ffn_gate_exps,
+        &llama_layer::ffn_up_exps,      &llama_layer::ffn_down_exps,
     };
 
     struct ggml_tensor * ffn_gate_inp_b    = nullptr;
@@ -1047,9 +1034,6 @@ struct llama_model {
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;
 
-    // The LES slot tensors belong to the model, but their mappings belong to one context.
-    mutable std::atomic_flag moe_slot_bank_in_use = ATOMIC_FLAG_INIT;
-
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;
 
@@ -1220,8 +1204,6 @@ struct llama_model_base : public llama_model {
     // layer's mapped carrier tensor
     ggml_tensor * create_packed_expert_view(llama_model_loader & ml, const LLM_TN_IMPL & tn,
             const std::initializer_list<int64_t> & ne, const llama_moe_experts_entry & entry);
-
-    void create_moe_slot_banks(llama_model_loader & ml);
 
     // helper: try merged gate_up_exps first, fall back to separate gate and up
     void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,

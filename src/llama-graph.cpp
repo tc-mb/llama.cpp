@@ -2712,13 +2712,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         slots = moe_slots->build_slot_ids_tensor(ctx0, selected_experts, il);
         cb(slots, "ffn_moe_slots", il);
 
-        if (moe_decode_phase && !moe_slots->decode_uses_bank(il)) {
-            const auto & layer = model.layers[il];
-            up_exps      = layer.ffn_up_exps_dec;
-            gate_exps    = layer.ffn_gate_exps_dec;
-            down_exps    = layer.ffn_down_exps_dec;
-            gate_up_exps = layer.ffn_gate_up_exps_dec;
-        }
+        up_exps      = moe_slots->get_experts(up_exps,      il, moe_decode_phase);
+        gate_exps    = moe_slots->get_experts(gate_exps,    il, moe_decode_phase);
+        down_exps    = moe_slots->get_experts(down_exps,    il, moe_decode_phase);
+        gate_up_exps = moe_slots->get_experts(gate_up_exps, il, moe_decode_phase);
     }
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)

@@ -74,9 +74,6 @@ struct llama_model_loader {
     int n_tensors = 0;
     int n_created = 0;
 
-    // Logical expert weights, replaced by cache views before buffer allocation.
-    ggml_context_ptr moe_meta;
-
     uint64_t n_elements = 0;
     size_t   n_bytes    = 0;
 
@@ -178,14 +175,10 @@ struct llama_model_loader {
     struct ctx_key {
         ggml_backend_buffer_type_t buft;
         bool lazy;
-        bool slots = false; // writable expert banks never wrap a file mapping
     };
 
     struct ctx_key_comparator {
         bool operator()(const ctx_key & lhs, const ctx_key & rhs) const {
-            if (lhs.slots != rhs.slots) {
-                return lhs.slots < rhs.slots;
-            }
             if (lhs.lazy != rhs.lazy) {
                 return lhs.lazy < rhs.lazy;
             }
@@ -269,7 +262,7 @@ struct llama_model_loader {
             bool allow_reshape) const;
 
     // Get (or create) the ggml context that holds the tensor metadata for this buffer type.
-    struct ggml_context * ctx_for_buft(const llama_hparams & hparams, ggml_backend_buffer_type_t buft, bool is_lazy = false, bool slots = false);
+    struct ggml_context * ctx_for_buft(const llama_hparams & hparams, ggml_backend_buffer_type_t buft, bool is_lazy = false);
 
     struct ggml_tensor * create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,

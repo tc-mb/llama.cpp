@@ -438,8 +438,8 @@ static void llama_moe_cache_for_each_host_fill_run(
 // gate, up, down or gate_up, down
 static std::vector<ggml_tensor *> llama_moe_cache_layer_experts(const llama_layer & layer, const llama_weight_scales * ws = nullptr, std::vector<llama_moe_cache_scales> * scales = nullptr) {
     std::vector<ggml_tensor *> res;
-    for (const auto & proj : llama_layer::moe_projections) {
-        ggml_tensor * t = layer.*proj.weight;
+    for (auto proj : llama_layer::moe_projections) {
+        ggml_tensor * t = layer.*proj;
         if (t != nullptr) {
             res.push_back(t);
             if (scales != nullptr) {

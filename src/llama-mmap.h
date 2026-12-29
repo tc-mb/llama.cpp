@@ -9,6 +9,7 @@
 // staging buffer size for direct I/O reads, 64MB works well for NVMe drives
 #define LLAMA_DIRECT_IO_BUFFER_SIZE (64 * 1024 * 1024)
 
+struct ggml_context;
 struct llama_file;
 struct llama_mmap;
 struct llama_mlock;
@@ -72,6 +73,8 @@ struct llama_mlock {
 
     void init(void * ptr);
     void grow_to(size_t target_size);
+
+    static void lock_buffers(ggml_context * ctx, llama_mlocks & locks);
 
     static const bool SUPPORTED;
 

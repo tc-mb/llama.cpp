@@ -1231,8 +1231,8 @@ static ggml_backend_buffer_type_t mmap_weight_buft(ggml_backend_buffer_type_t bu
 }
 
 ggml_context * llama_model_loader::ctx_for_buft(
-        const llama_hparams & hparams, ggml_backend_buffer_type_t buft, bool is_lazy, bool slots) {
-    const ctx_key key { buft, is_lazy, slots };
+        const llama_hparams & hparams, ggml_backend_buffer_type_t buft, bool is_lazy) {
+    const ctx_key key { buft, is_lazy };
 
     auto it = ctx_map.find(key);
     if (it == ctx_map.end()) {
@@ -1240,8 +1240,8 @@ ggml_context * llama_model_loader::ctx_for_buft(
         int max_n_tensors = n_tensors;
         max_n_tensors += 1;                   // duplicated output tensor
         max_n_tensors += hparams.n_layer()*2; // duplicated rope freq tensors
-        if (slots || (metadata && gguf_find_key(metadata, "les.moe.layout") >= 0)) {
-            max_n_tensors += hparams.n_layer_all*10; // expert banks and their views
+        if (metadata && gguf_find_key(metadata, "les.moe.layout") >= 0) {
+            max_n_tensors += hparams.n_layer_all*10; // packed expert views
         }
         if (files.empty()) {
             max_n_tensors += hparams.n_layer()*256; // this should be well above what any model actually uses

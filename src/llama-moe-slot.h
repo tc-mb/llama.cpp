@@ -3,12 +3,10 @@
 #include "ggml-backend.h"
 
 #include <cstdint>
+#include <map>
 #include <memory>
 
 struct llama_model;
-
-// Buffer type for newly allocated slots that the CPU can fill directly.
-ggml_backend_buffer_type_t llama_moe_slot_buffer_type(ggml_backend_dev_t dev);
 
 // LES (Lookahead Expert Scheduling) MoE slot runtime.
 //
@@ -25,6 +23,11 @@ public:
 
     // true if the layer has routed experts managed by this runtime
     bool uses_layer(int layer) const;
+
+    // The view used by both the slot installer and the expert matmul in this context.
+    ggml_tensor * get_experts(const ggml_tensor * w, int layer, bool decode) const;
+
+    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
     // Wrap the expert ids tensor with a CPU custom op that maps expert ids to slot ids and
     // installs the missing experts before the matmul runs.

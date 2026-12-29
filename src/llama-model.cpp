@@ -7,7 +7,6 @@
 #include "llama-mmap.h"
 #include "llama-moe-cache.h"
 #include "llama-moe-experts.h"
-#include "llama-moe-slot.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
 
@@ -1524,6 +1523,7 @@ struct llama_model::impl {
 
     // LES expert layout with the experts streamed through the slot runtime (--moe-slot-bank)
     std::unique_ptr<llama_moe_experts> moe_experts;
+    ggml_context_ptr moe_meta; // shapes only, each context owns its writable expert banks
     // LES packed expert layout, when the model file declares `les.moe.layout` and the
     // experts are mapped in place (no slot bank)
     std::unique_ptr<llama_moe_experts> moe_packed;
@@ -2145,15 +2145,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         layers.resize(hparams.n_layer_all);
 
-        // Describe the routed weights first. Only the banks and their views need storage.
         if (moe_slot_bank_enabled()) {
-            ml.moe_meta = llama_moe_cache::init_ctx(4*layers.size());
+            pimpl->moe_meta = llama_moe_cache::init_ctx(4*layers.size());
         }
         load_arch_tensors(ml);
-        if (ml.moe_meta) {
-            create_moe_slot_banks(ml);
-            ml.moe_meta.reset();
-        }
 
         for (int i = 0; i < n_layer_all; ++i) {
             auto & layer = layers[i];
@@ -2190,7 +2185,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         for (auto * cur = ggml_get_first_tensor(ctx_ptr.get()); cur != NULL; cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {
             const char * name = ggml_get_name(cur);
             tensors_by_name.emplace_back(name, cur);
-            if (!has_host_exps && is_host && !ctx_key.slots && strstr(name, "exps.weight") != nullptr) {
+            if (!has_host_exps && is_host && strstr(name, "exps.weight") != nullptr) {
                 has_host_exps = true;
             }
         }
@@ -2251,7 +2246,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
 
-        if (!ctx_key.slots && (ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+        if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
             const size_t max_size = ggml_get_max_tensor_size(ctx);
 
@@ -2276,18 +2271,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             auto buf = llama_memory_bufs::alloc_buf(ctx, buft, ml.no_alloc, ggml_backend_buft_name(buft));
             // lock the buffers that hold the tensors: a multi_buffer has no base, and its parts are pageable memory when pinning fails
             if (use_mlock && !ml.no_alloc && ggml_backend_buffer_is_host(buf.get())) {
-                std::vector<ggml_backend_buffer_t> lock_bufs;
-                for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-                    if (t->buffer != nullptr && std::find(lock_bufs.begin(), lock_bufs.end(), t->buffer) == lock_bufs.end()) {
-                        lock_bufs.push_back(t->buffer);
-                    }
-                }
-                for (ggml_backend_buffer_t lock_buf : lock_bufs) {
-                    pimpl->mlock_bufs.emplace_back(new llama_mlock);
-                    auto & mlock_buf = pimpl->mlock_bufs.back();
-                    mlock_buf->init   (ggml_backend_buffer_get_base(lock_buf));
-                    mlock_buf->grow_to(ggml_backend_buffer_get_size(lock_buf));
-                }
+                llama_mlock::lock_buffers(ctx, pimpl->mlock_bufs);
             }
             bufs.emplace_back(std::move(buf));
         }
@@ -2305,9 +2289,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
 
-        if (!ctx_key.slots) {
-            ctx_bufs.emplace_back(ctx, std::move(buf_ptrs));
-        }
+        ctx_bufs.emplace_back(ctx, std::move(buf_ptrs));
     }
 
     if (llama_supports_gpu_offload()) {
@@ -2715,7 +2697,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
     }
-    if (ml.moe_meta && !(flags & TENSOR_SKIP) && tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
+    if (pimpl->moe_meta && !(flags & TENSOR_SKIP) && tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
             (tn.tensor == LLM_TENSOR_FFN_GATE_UP_EXPS || tn.tensor == LLM_TENSOR_FFN_GATE_EXPS ||
              tn.tensor == LLM_TENSOR_FFN_UP_EXPS || tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS)) {
         const std::string name = tn.str();
@@ -2728,7 +2710,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
             throw std::runtime_error(format("missing expert layout for '%s'", name.c_str()));
         }
 
-        ggml_tensor * t = ggml_new_tensor(ml.moe_meta.get(), entry->type, (int) ne.size(), ne.begin());
+        ggml_tensor * t = ggml_new_tensor(pimpl->moe_meta.get(), entry->type, (int) ne.size(), ne.begin());
         if (t->ne[2] != entry->expert_count || t->nb[2] != entry->bytes_per_expert ||
                 (weight && !llama_moe_cache::same_layout(t, weight))) {
             throw std::runtime_error(format("expert layout mismatch for '%s'", name.c_str()));
@@ -4161,13 +4143,7 @@ int32_t llama_model::moe_prefetch_slots() const {
     if (!pimpl->moe_experts) {
         return 0;
     }
-    // This must mirror the slot runtime's lookahead prefetch defaults exactly. Every `.dec`
-    // tensor is decode_window + moe_prefetch_slots() slots wide, and the runtime sizes its
-    // own window from the same depth; if the two disagree the runtime rejects the tensors
-    // and the decode window silently falls back to the shared bank.
-    //
-    // The prefetch is on whenever experts stream, so the default is on here too. Only an
-    // explicit LLAMA_MOE_LOOKAHEAD_PREFETCH=0 turns it off.
+    // The context adds this many staging slots to each layer's decode window.
     const char * s = std::getenv("LLAMA_MOE_LOOKAHEAD_PREFETCH");
     if (s && s[0] == '0') {
         return 0;
@@ -4179,8 +4155,7 @@ int32_t llama_model::moe_prefetch_slots() const {
             k = v;
         }
     }
-    // Same capacity guard as the runtime: it drops the depth to 0 when the per-layer view is
-    // narrower than 2*depth+8. Reproduce it so the tensor width follows.
+    // Reserve room for demand reads in a small bank.
     const int32_t view = (hparams.n_expert > 0 && params.moe_slot_bank >= (int32_t) (2 * hparams.n_expert))
                        ? (int32_t) hparams.n_expert : params.moe_slot_bank;
     if (view > 0 && view < 2 * k + 8) {
@@ -4199,85 +4174,6 @@ ggml_tensor * llama_model_base::create_packed_expert_view(llama_model_loader & m
         throw std::runtime_error(format("expert carrier '%s' size does not match its layout", entry.packed_tensor_name.c_str()));
     }
     return ml.packed_expert_view(carrier, tn.str(), entry.type, ne, entry.offset_in_expert, entry.expert_stride);
-}
-
-void llama_model_base::create_moe_slot_banks(llama_model_loader & ml) {
-    const int64_t prefill = moe_slot_bank_size();
-    const int32_t decode  = moe_decode_window();
-    const int32_t extra   = moe_prefetch_slots();
-    const auto widths = moe_layer_windows();
-
-    // Window widths are indexed by routed layer, excluding leading dense layers.
-    std::vector<int64_t> window(layers.size());
-    size_t routed = 0;
-    for (size_t il = 0; il < layers.size(); ++il) {
-        if (layers[il].ffn_down_exps && decode > 0) {
-            window[il] = widths.at(routed++) + extra;
-        }
-    }
-
-    size_t resident = 0;
-    int n_groups = 0;
-    int n_views = 0;
-    for (const auto & proj : llama_layer::moe_projections) {
-        struct group {
-            ggml_backend_dev_t dev;
-            ggml_tensor * ref;
-            int64_t capacity;
-            std::vector<int> layers;
-        };
-        std::vector<group> groups;
-        for (int il = 0; il < (int) layers.size(); ++il) {
-            ggml_tensor * w = layers[il].*proj.weight;
-            if (!w) {
-                continue;
-            }
-            auto dev = dev_layer(il);
-            auto it = std::find_if(groups.begin(), groups.end(), [&](const group & g) {
-                return g.dev == dev && llama_moe_cache::same_layout(g.ref, w);
-            });
-            if (it == groups.end()) {
-                groups.push_back({ dev, w, prefill, {} });
-                it = groups.end() - 1;
-            }
-            it->layers.push_back(il);
-            it->capacity += window[il];
-        }
-
-        // All layers share the prefix. Each decode view owns a disjoint suffix range.
-        for (const auto & g : groups) {
-            auto buft = llama_moe_slot_buffer_type(g.dev);
-            if (!buft) {
-                throw std::runtime_error(format("no CPU-writable expert slots on %s", ggml_backend_dev_name(g.dev)));
-            }
-            auto * ctx = ml.ctx_for_buft(hparams, buft, false, true);
-            auto * bank = llama_moe_cache::create_bank(ctx, g.ref, g.capacity);
-            ggml_format_name(bank, "%s.base", g.ref->name);
-            resident += ggml_nbytes(bank);
-            ++n_groups;
-
-            int64_t first = prefill;
-            for (int il : g.layers) {
-                auto & layer = layers[il];
-                const char * name = (layer.*proj.weight)->name;
-                layer.*proj.weight = llama_moe_cache::view_bank(ctx, bank, 0, prefill);
-                ggml_set_name(layer.*proj.weight, name);
-                ++n_views;
-                if (window[il] > 0) {
-                    layer.*proj.window = llama_moe_cache::view_bank(ctx, bank, first, window[il]);
-                    ggml_format_name(layer.*proj.window, "%s.dec", name);
-                    first += window[il];
-                }
-            }
-            GGML_ASSERT(first == g.capacity);
-        }
-    }
-
-    LLAMA_LOG_INFO("%s: MoE slot bank %d groups, %.2f MiB resident; %d prefill windows%s\n",
-            __func__, n_groups, resident / 1024.0 / 1024.0, n_views,
-            decode > 0 ? format(", %d decode windows (c=%d, layer widths %s)", n_views, decode,
-                                std::getenv("LLAMA_MOE_LAYER_WINDOWS") ? "on" : "off").c_str()
-                       : " (no decode windows)");
 }
 
 llama_model_base::llama_model_base(const struct llama_model_params & params) : llama_model(params), model(this), tn(model->arch),

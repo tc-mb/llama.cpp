@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 
 #include "ggml.h"
+#include "ggml-backend.h"
 
 #include <cstring>
 #include <cstdlib>
@@ -1049,6 +1050,21 @@ struct llama_mlock::impl {
 
     bool failed_already;
 };
+
+void llama_mlock::lock_buffers(ggml_context * ctx, llama_mlocks & locks) {
+    std::vector<ggml_backend_buffer_t> lock_bufs;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->buffer != nullptr && std::find(lock_bufs.begin(), lock_bufs.end(), t->buffer) == lock_bufs.end()) {
+            lock_bufs.push_back(t->buffer);
+        }
+    }
+    for (ggml_backend_buffer_t lock_buf : lock_bufs) {
+        locks.emplace_back(new llama_mlock);
+        auto & mlock_buf = locks.back();
+        mlock_buf->init   (ggml_backend_buffer_get_base(lock_buf));
+        mlock_buf->grow_to(ggml_backend_buffer_get_size(lock_buf));
+    }
+}
 
 llama_mlock::llama_mlock() : pimpl(std::make_unique<impl>()) {}
 llama_mlock::~llama_mlock() = default;
