@@ -54,15 +54,15 @@ def cache_blocks(buffered):
             yield case, r, tuple(labels[(k + r + 3*i) % n] for k in order)
 
 
-def les_cache_blocks(fixed=False):
+def les_cache_blocks(fixed=False, rounds=3):
     for i, case in enumerate(('t8', 'long_4k')):
-        for r in range(4 if fixed else 6):
+        for r in range(rounds + 1 if fixed else 6):
             order = tuple(LES_PAIR) if fixed else ('les', 'les-cached')
             yield case, r, order[::-1] if (r+i) % 2 else order
 
 
-def update_blocks():
-    for case, r, order in les_cache_blocks(True):
+def update_blocks(rounds=3):
+    for case, r, order in les_cache_blocks(True, rounds):
         yield case, r, tuple('les-updated' if label == 'les-fixed' else label for label in order)
     # Smoke-test the official cache in the same binary. Keep these runs out of the timing pairs.
     for case in ('t8', 'long_4k'):
@@ -217,7 +217,7 @@ def run(args):
     if args.cache_test:
         todo = list(cache_blocks(args.buffered))
     elif args.les_update:
-        todo = list(update_blocks())
+        todo = list(update_blocks(6 if args.refactor else 3))
     elif args.les_cache_test or args.les_fix:
         todo = list(les_cache_blocks(bool(args.les_fix)))
     check(0 <= args.start < len(todo), 'start offset')
@@ -261,11 +261,15 @@ def main():
     group.add_argument('--les-cache-test', action='store_true', help='compare both LES file cache policies')
     group.add_argument('--les-fix', type=Path, help='compare the original and fixed LES builds with F_NOCACHE=1')
     group.add_argument('--les-update', type=Path, help='compare LES before and after merging master and check the official cache')
+    p.add_argument('--refactor', metavar='COMMIT', help='pair a refactor of the merged LES tree with its baseline (six balanced trials)')
     p.add_argument('--buffered', type=Path, help='also compare diagnostic builds with F_NOCACHE=0')
     p.add_argument('--start', type=int, default=0)
     args = p.parse_args()
     check(not args.buffered or args.cache_test, 'buffered requires cache-test')
     args.pair = UPDATE if args.les_update else LES_PAIR if args.les_fix else None
+    if args.refactor:
+        check(args.les_update and re.fullmatch('[0-9a-f]{40}', args.refactor) and args.refactor != MERGED, 'expected --les-update and a new full commit ID')
+        args.pair = {'les': MERGED, 'les-updated': args.refactor, 'official-updated': args.refactor}
     cache_test = args.cache_test or args.les_cache_test or bool(args.pair)
     check(not cache_test or (args.openmp and not args.coverage), 'cache test requires OpenMP and no coverage')
     args.inputs = ROOT/'les-inputs-20261228'
@@ -310,8 +314,12 @@ def main():
                 ref = 'HEAD' if root == candidate else 'HEAD^1'
                 expected = args.pair['les'] if root == args.build else args.pair['les-updated' if args.les_update else 'les-fixed']
                 if args.les_update:
-                    check(read('git','-C',str(repo),'rev-parse','HEAD^2') == '2342220a621866a309498e003a894d5083ec8909', 'wrong upstream')
-                if root == (args.les_update or args.build):
+                    if args.refactor:
+                        ref = 'HEAD' if root == candidate else MERGED
+                        check(read('git','-C',str(repo),'merge-base',MERGED,'HEAD') == MERGED, 'unexpected refactor base')
+                    upstream = MERGED+'^2' if args.refactor else 'HEAD^2'
+                    check(read('git','-C',str(repo),'rev-parse',upstream) == '2342220a621866a309498e003a894d5083ec8909', 'wrong upstream')
+                if args.refactor or root == (args.les_update or args.build):
                     objects = [read('git','-C',str(repo),'rev-parse',ref+':'+p) for p in
                                ('src/llama-moe-slot.cpp','src/llama-moe-slot.h','src/models/qwen35moe.cpp')]
                     check((d/'source-objects').read_text().split() == objects, 'original source mismatch')
