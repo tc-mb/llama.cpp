@@ -39,13 +39,17 @@ def blocks():
             yield case, r, tuple(list(REVISIONS)[j] for j in order)
 
 
-def validate(log, arm, case):
+def validate(log, arm, case, openmp):
+    check(('OPENMP = 1' in log) == openmp, 'unexpected OpenMP runtime setting')
+    check(('libomp.dylib' in log) == openmp, 'unexpected OpenMP library')
+    if openmp:
+        check(str(Path.home()/'.local/libomp/lib/libomp.dylib') in log, 'wrong OpenMP path')
     les = arm.startswith('les')
     for marker in ('MTL0 (Apple M5)', 'offloaded 41/41', 'n_threads = 4 (n_threads_batch = 4)',
                    'MTL : EMBED_LIBRARY = 1'):
         check(marker in log, 'missing ' + marker)
     check(not re.search(r'fallback to shared bank|F_NOCACHE .*failed|failed to set F_NOCACHE|out of memory|'
-                        r'OPENMP = 1|libomp\.dylib|MTL0_Private|use shared buffers\s*=\s*false|'
+                        r'MTL0_Private|use shared buffers\s*=\s*false|'
                         r'MoE host cache size =|fallback experts =|early commits =|decode-profile:', log, re.I),
           'unexpected path')
     times = re.findall(r'common_perf_print:\s+(?:prompt )?eval time\s*=\s*([\d.]+) ms /\s*(\d+) (?:tokens|runs)', log)
@@ -106,7 +110,8 @@ def launch(args, folder, case, r, arm, initial):
     prompt = args.inputs/(case+'.txt')
     target = args.manifest['expected'][case]
     check(sha(prompt) == args.manifest['input'][prompt.name], 'prompt changed')
-    cmd = [f'DYLD_LIBRARY_PATH={bin_dir}', 'DYLD_PRINT_LIBRARIES=1', 'GGML_METAL_SHARED_BUFFERS_ENABLE=1']
+    libraries = f'{bin_dir}:{Path.home()}/.local/libomp/lib' if args.openmp else str(bin_dir)
+    cmd = [f'DYLD_LIBRARY_PATH={libraries}', 'DYLD_PRINT_LIBRARIES=1', 'GGML_METAL_SHARED_BUFFERS_ENABLE=1']
     if args.coverage:
         cmd += [f'LLVM_PROFILE_FILE={folder}/paths-%m.profraw']
     if les:
@@ -140,7 +145,7 @@ def launch(args, folder, case, r, arm, initial):
     result['involuntary'] = int(re.search(r'(\d+)\s+involuntary context switches', perf)[1])
     result['voluntary'] = int(re.search(r'(\d+)\s+voluntary context switches', perf)[1])
     result['user_s'], result['sys_s'] = map(float, re.search(r'([\d.]+) user\s+([\d.]+) sys', perf).groups())
-    result.update(validate(log, arm, case))
+    result.update(validate(log, arm, case, args.openmp))
     result.update(case=case, arm=arm, round=r, budget=4096, limit=8192, diagnostic=bool(args.coverage))
     dump(folder/(arm+'.json'), result)
     print(now(), folder.name, arm, 'pp=%.2f tg=%.2f peak=%.1f rss=%.1f allocated=%.2f' %
@@ -185,6 +190,7 @@ def main():
     p.add_argument('build', type=Path)
     p.add_argument('output', type=Path)
     p.add_argument('--coverage', type=Path)
+    p.add_argument('--openmp', action='store_true')
     p.add_argument('--start', type=int, default=0)
     args = p.parse_args()
     args.inputs = ROOT/'les-inputs-20261228'
@@ -218,18 +224,21 @@ def main():
             check(not read('git','-C',str(repo),'status','--porcelain'), 'dirty runtime checkout')
             subprocess.run(['shasum','-a','256','-c','binaries.sha256'],cwd=d,check=True)
             config = (d/'build/CMakeCache.txt').read_text()
-            for key in ('CMAKE_BUILD_TYPE:STRING=Release', 'GGML_OPENMP_ENABLED:INTERNAL=OFF',
+            mode = 'ON' if args.openmp else 'OFF'
+            for key in ('CMAKE_BUILD_TYPE:STRING=Release', 'GGML_OPENMP_ENABLED:INTERNAL='+mode,
+                        'GGML_OPENMP:BOOL='+mode,
                         'GGML_METAL:BOOL=ON', 'GGML_METAL_EMBED_LIBRARY:BOOL=ON'):
                 check(key in config, 'wrong build flag ' + key)
             commands = (d/'build/compile_commands.json').read_text()
-            check('GGML_USE_OPENMP' not in commands and 'libomp.dylib' not in (d/'cpu-link.log').read_text(), 'OpenMP active')
+            check(('GGML_USE_OPENMP' in commands) == args.openmp, 'OpenMP compiler flags')
+            check(('libomp.dylib' in (d/'cpu-link.log').read_text()) == args.openmp, 'OpenMP linkage')
             check(('-fcoverage-mapping' in commands) == (root == args.coverage), 'profile mix-up')
         subprocess.run(['/usr/bin/cc','-O2','-Wall','-Wextra','-Werror',str(SUPPORT/'cache-pages.c'),
                         '-o',str(args.helper)], env=bench.CLEAN, check=True)
         dump(args.output/'metadata.json', dict(start=args.start, build=str(args.build), manifest=MANIFEST,
              harness=read('git','rev-parse','HEAD'), revisions=REVISIONS, files=args.files, cases=CASES,
              budget=ENTRY, support=OLD, os=read('sw_vers','-productVersion'), coverage=str(args.coverage or ''),
-             cache_probe=sha(args.helper), time=now()))
+             cache_probe=sha(args.helper), openmp=args.openmp, time=now()))
         run(args)
         print(now(), 'COMPLETE', flush=True)
 
