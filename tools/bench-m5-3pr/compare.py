@@ -30,6 +30,7 @@ REVISIONS = {
 # Each set of four orders balances position and the preceding process.
 ORDERS = ((0, 1, 3, 2), (1, 2, 0, 3), (2, 3, 1, 0), (3, 0, 2, 1))
 ENTRY = plan(4096)
+LES_PAIR = {'les': '4cc9c1bd8125bb0f06145f22c7698a79f9173738', 'les-fixed': 'a14a9894a0549af7ef5166117469aea1fe448689'}
 
 
 def blocks():
@@ -51,10 +52,10 @@ def cache_blocks(buffered):
             yield case, r, tuple(labels[(k + r + 3*i) % n] for k in order)
 
 
-def les_cache_blocks():
+def les_cache_blocks(fixed=False):
     for i, case in enumerate(('t8', 'long_4k')):
-        for r in range(6):
-            order = ('les', 'les-cached')
+        for r in range(4 if fixed else 6):
+            order = tuple(LES_PAIR) if fixed else ('les', 'les-cached')
             yield case, r, order[::-1] if (r+i) % 2 else order
 
 
@@ -139,6 +140,8 @@ def launch(args, folder, case, r, label, initial):
     arm, _, mode = label.partition('-')
     mmap = mode == 'mmap'
     root = args.buffered if mode == 'buffered' else (args.coverage or args.build)
+    if mode == 'fixed':
+        root = args.les_fix
     les = arm.startswith('les')
     entry = ENTRY
     bin_dir = root/arm/'build/bin'
@@ -165,10 +168,11 @@ def launch(args, folder, case, r, label, initial):
     else:
         cmd += ['-cmoe', '-lm', 'mmap', '--moe-cache-mib', '4096',
                 '--moe-cache-cpu-share', '0', '--moe-cache-host-mib', '0']
-    meta = dict(revision=REVISIONS[arm], arm=arm, case=case, round=r, plan=entry, expected=target,
+    revision = LES_PAIR[label] if args.les_fix else REVISIONS[arm]
+    meta = dict(revision=revision, arm=arm, case=case, round=r, plan=entry, expected=target,
                 input_hash=sha(prompt), binary=sha(exe), library=sha(bin_dir/'libllama.dylib'),
                 cpu=sha(bin_dir/'libggml-cpu.dylib'), metal=sha(bin_dir/'libggml-metal.dylib'))
-    if args.cache_test or args.les_cache_test:
+    if args.cache_test or args.les_cache_test or args.les_fix:
         meta['f_nocache'] = None if mmap else int(mode not in ('buffered', 'cached'))
     meta['cache'] = bench.prepare_cache(args, folder, label, True, initial)
     result = bench.measure(folder, label, cmd, initial, meta, limit=entry['limit'])
@@ -185,7 +189,7 @@ def launch(args, folder, case, r, label, initial):
     result['voluntary'] = int(re.search(r'(\d+)\s+voluntary context switches', perf)[1])
     result['user_s'], result['sys_s'] = map(float, re.search(r'([\d.]+) user\s+([\d.]+) sys', perf).groups())
     result.update(validate(log, arm, case, args.openmp, mmap, mode == 'cached'))
-    if args.cache_test or args.les_cache_test:
+    if args.cache_test or args.les_cache_test or args.les_fix:
         result.update(f_nocache=meta['f_nocache'], label=label)
     if args.cache_test:
         check(result['mc_slots'] == 2252, 'unexpected slot count')
@@ -200,8 +204,8 @@ def run(args):
     todo = [('t8', 0, ('combined',))] if args.coverage else list(blocks())
     if args.cache_test:
         todo = list(cache_blocks(args.buffered))
-    elif args.les_cache_test:
-        todo = list(les_cache_blocks())
+    elif args.les_cache_test or args.les_fix:
+        todo = list(les_cache_blocks(bool(args.les_fix)))
     check(0 <= args.start < len(todo), 'start offset')
     args.calibrations = 0
     initial = start(args)
@@ -241,11 +245,12 @@ def main():
     group = p.add_mutually_exclusive_group()
     group.add_argument('--cache-test', action='store_true', help='compare official readers against mmap')
     group.add_argument('--les-cache-test', action='store_true', help='compare both LES file cache policies')
+    group.add_argument('--les-fix', type=Path, help='compare the original and fixed LES builds with F_NOCACHE=1')
     p.add_argument('--buffered', type=Path, help='also compare diagnostic builds with F_NOCACHE=0')
     p.add_argument('--start', type=int, default=0)
     args = p.parse_args()
     check(not args.buffered or args.cache_test, 'buffered requires cache-test')
-    cache_test = args.cache_test or args.les_cache_test
+    cache_test = args.cache_test or args.les_cache_test or bool(args.les_fix)
     check(not cache_test or (args.openmp and not args.coverage), 'cache test requires OpenMP and no coverage')
     args.inputs = ROOT/'les-inputs-20261228'
     args.models = ROOT/'models'
@@ -267,9 +272,12 @@ def main():
         args.helper = args.output/'cache-pages'
         check(not args.helper.exists() and not (args.output/'metadata.json').exists(), 'use a new output directory')
         arms = ('official', 'combined') if args.cache_test else tuple(REVISIONS)
-        if args.les_cache_test:
+        if args.les_cache_test or args.les_fix:
             arms = ('les',)
         builds = [(args.build, arm) for arm in arms]
+        if args.les_fix:
+            check((args.les_fix/'exit-code').read_text().strip() == '0', 'incomplete fixed build')
+            builds.append((args.les_fix, 'les'))
         if args.buffered:
             check((args.buffered/'exit-code').read_text().strip() == '0', 'incomplete diagnostic build')
             builds.extend((args.buffered, arm) for arm in arms)
@@ -279,7 +287,16 @@ def main():
         for root, arm in builds:
             repo = ROOT/('mc3-'+arm)
             d = root/arm
-            check((d/'revision').read_text().strip() == REVISIONS[arm] == read('git','-C',str(repo),'rev-parse','HEAD'),
+            expected, ref = REVISIONS[arm], 'HEAD'
+            if args.les_fix:
+                repo = ROOT/'les-stable23-1229'
+                ref = 'HEAD' if root == args.les_fix else 'HEAD^'
+                expected = LES_PAIR['les-fixed' if root == args.les_fix else 'les']
+                if root == args.build:
+                    objects = [read('git','-C',str(repo),'rev-parse',ref+':'+p) for p in
+                               ('src/llama-moe-slot.cpp','src/llama-moe-slot.h','src/models/qwen35moe.cpp')]
+                    check((d/'source-objects').read_text().split() == objects, 'original source mismatch')
+            check((d/'revision').read_text().strip() == expected == read('git','-C',str(repo),'rev-parse',ref),
                   'revision '+arm)
             check(not read('git','-C',str(repo),'status','--porcelain'), 'dirty runtime checkout')
             subprocess.run(['shasum','-a','256','-c','binaries.sha256'],cwd=d,check=True)
@@ -289,7 +306,10 @@ def main():
                         'GGML_OPENMP:BOOL='+mode,
                         'GGML_METAL:BOOL=ON', 'GGML_METAL_EMBED_LIBRARY:BOOL=ON'):
                 check(key in config, 'wrong build flag ' + key)
-            commands = (d/'build/compile_commands.json').read_text()
+            if args.les_fix and root == args.build:
+                commands = (d/'build/ggml/src/CMakeFiles/ggml-cpu.dir/flags.make').read_text()
+            else:
+                commands = (d/'build/compile_commands.json').read_text()
             if args.cache_test:
                 src = repo/'src/llama-moe-cache.cpp'
                 original = src.read_bytes()
@@ -301,12 +321,14 @@ def main():
                 inputs = [c['file'] for c in json.loads(commands) if c['file'].endswith('/llama-moe-cache.cpp')]
                 check(inputs == [str(src)], 'wrong reader source')
             check(('GGML_USE_OPENMP' in commands) == args.openmp, 'OpenMP compiler flags')
-            check(('libomp.dylib' in (d/'cpu-link.log').read_text()) == args.openmp, 'OpenMP linkage')
+            check(('libomp.dylib' in read('otool','-L',str(d/'build/bin/libggml-cpu.dylib'))) == args.openmp,
+                  'OpenMP linkage')
             check(('-fcoverage-mapping' in commands) == (root == args.coverage), 'profile mix-up')
         subprocess.run(['/usr/bin/cc','-O2','-Wall','-Wextra','-Werror',str(SUPPORT/'cache-pages.c'),
                         '-o',str(args.helper)], env=bench.CLEAN, check=True)
         dump(args.output/'metadata.json', dict(start=args.start, build=str(args.build), manifest=MANIFEST,
-             harness=read('git','rev-parse','HEAD'), revisions={a: REVISIONS[a] for a in arms}, files=args.files,
+             harness=read('git','rev-parse','HEAD'), revisions=LES_PAIR if args.les_fix else {a: REVISIONS[a] for a in arms},
+             fixed_build=str(args.les_fix or ''), files=args.files,
              cases={k: CASES[k] for k in ('t8', 'long_4k')} if cache_test else CASES,
              cache_test=args.cache_test, les_cache_test=args.les_cache_test, buffered=str(args.buffered or ''),
              budget=ENTRY, support=OLD, os=read('sw_vers','-productVersion'), coverage=str(args.coverage or ''),
