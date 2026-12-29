@@ -44,20 +44,26 @@ def validate(log, arm, case, openmp):
     check(('libomp.dylib' in log) == openmp, 'unexpected OpenMP library')
     if openmp:
         check(str(Path.home()/'.local/libomp/lib/libomp.dylib') in log, 'wrong OpenMP path')
-    les = arm.startswith('les')
     for marker in ('MTL0 (Apple M5)', 'offloaded 41/41', 'n_threads = 4 (n_threads_batch = 4)',
                    'MTL : EMBED_LIBRARY = 1'):
         check(marker in log, 'missing ' + marker)
-    check(not re.search(r'fallback to shared bank|F_NOCACHE .*failed|failed to set F_NOCACHE|out of memory|'
-                        r'MTL0_Private|use shared buffers\s*=\s*false|'
-                        r'MoE host cache size =|fallback experts =|early commits =|decode-profile:', log, re.I),
-          'unexpected path')
     times = re.findall(r'common_perf_print:\s+(?:prompt )?eval time\s*=\s*([\d.]+) ms /\s*(\d+) (?:tokens|runs)', log)
     check(len(times) == 2 and [int(n) for _, n in times] == [CASES[case], 127], 'invalid eval counts')
     pp, tg = [1000*int(n)/float(ms) for ms,n in times]
     result = dict(pp=pp, tg=tg, tokens=CASES[case], steps=127, prefill_ms=float(times[0][0]),
                   decode_ms=float(times[1][0]),
                   load_ms=float(re.search(r'common_perf_print:\s+load time\s*=\s*([\d.]+) ms', log)[1]))
+    result.update(validate_cache(log, arm))
+    return result
+
+
+def validate_cache(log, arm):
+    les = arm.startswith('les')
+    result = {}
+    check(not re.search(r'fallback to shared bank|F_NOCACHE .*failed|failed to set F_NOCACHE|out of memory|'
+                        r'MTL0_Private|use shared buffers\s*=\s*false|'
+                        r'MoE host cache size =|fallback experts =|early commits =|decode-profile:', log, re.I),
+          'unexpected path')
     if not les:
         check(not re.search(r'direct I/O read failed|disabled after a failed read|no direct I/O for|no pinned buffer for|'
                             r'direct I/O is not used|MoE cache budget is too small|lookahead-prefetch:|pack_layers=', log, re.I),
