@@ -1,6 +1,10 @@
 // Run two independent sequences on the same LES model. No model content is printed.
 #include "llama.h"
 #include "llama-ext.h"
+#include "llama-model.h"
+#include "ggml-cpp.h"
+#include "gguf.h"
+#include <random>
 
 #include <algorithm>
 #include <cmath>
@@ -113,6 +117,64 @@ static trace reference(llama_model * model, int size, tokens input, int count) {
     return ref;
 }
 
+// A deterministic rank-8 adapter for a routed layer other than layer zero.
+// Enabling it only after prefill checks the window independently of the prefill bank.
+static void check_adapter(llama_model * model, const char * path, const char * input_path, const trace & base) {
+    const char * name = "blk.1.ffn_down_exps.weight";
+    ggml_backend_buffer_type_t placement = nullptr;
+    const ggml_tensor * w = model->get_tensor_meta(name, placement);
+    require(w && !w->buffer && !w->data && w->ne[2] == 256 && placement, "expert descriptor");
+    const auto * embedding = model->get_tensor("token_embd.weight");
+    require(embedding && model->get_tensor_meta("token_embd.weight", placement) == embedding &&
+            placement == ggml_backend_buffer_get_type(embedding->buffer), "regular descriptor");
+    require(!model->get_tensor_meta("unknown.weight", placement), "unexpected descriptor");
+    {
+        ggml_context_ptr ctx(ggml_init({48u<<20, nullptr, false}));
+        gguf_context_ptr file(gguf_init_empty());
+        gguf_set_val_str(file.get(), "general.type", "adapter");
+        gguf_set_val_str(file.get(), "general.architecture", "qwen35moe");
+        gguf_set_val_str(file.get(), "adapter.type", "lora");
+        gguf_set_val_f32(file.get(), "adapter.lora.alpha", 8.f);
+        auto * a = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, w->ne[0], 8, w->ne[2]);
+        auto * b = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, 8, w->ne[1], w->ne[2]);
+        ggml_format_name(a, "%s.lora_a", name);
+        ggml_format_name(b, "%s.lora_b", name);
+        std::minstd_rand rand(123);
+        for (auto * t : {a, b}) {
+            for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+                static_cast<float *>(t->data)[i] = (int(rand()%201)-100)*0.0005f;
+            }
+            gguf_add_tensor(file.get(), t);
+        }
+        require(gguf_write_to_file(file.get(), path, false), "adapter fixture");
+    }
+    auto * lora = llama_adapter_lora_init(model, path);
+    require(lora != nullptr, "load adapter");
+    auto * vocab = llama_model_get_vocab(model);
+    int size = llama_vocab_n_tokens(vocab);
+    for (int phase : {0, 1}) {
+        auto ctx = create(model);
+        auto input = prompt(vocab, input_path);
+        trace trial;
+        if (phase) {
+            step(ctx.get(), size, input, trial, -1);
+            require(trial.ids.front() == base.ids.front(), "different prompt token");
+        }
+        float scale = 1.f;
+        require(llama_set_adapters_lora(ctx.get(), &lora, 1, &scale) == 0, "activate adapter");
+        step(ctx.get(), size, input, trial, -1);
+        double change = 0;
+        for (int i = 0; i < size; ++i) {
+            double d = std::abs(double(trial.logits.back()[i])-base.logits.at(phase)[i]);
+            require(std::isfinite(d), "invalid LoRA scores");
+            change = std::max(change, d);
+        }
+        printf("adapter_phase=%s expert_count=256 max_change=%.9g\n", phase ? "decode" : "prefill", change);
+        require(change > 0, "adapter had no effect");
+    }
+    llama_adapter_lora_free(lora);
+}
+
 static void check_contexts(char ** args) {
     size_t estimate;
     {
@@ -151,10 +213,12 @@ static void check_contexts(char ** args) {
     require(ref_a.checked+ref_b.checked == size_t(size)*40, "missing logits");
     printf("tokens=40 matched=40 checked=%zu max_delta_a=%.9g max_delta_b=%.9g after_free=4\n",
             ref_a.checked+ref_b.checked, ref_a.max_delta, ref_b.max_delta);
+    left.reset();
+    check_adapter(model.get(), args[4], args[2], ref_a);
 }
 
 int main(int argc, char ** argv) {
-    if (argc != 4) {
+    if (argc != 5) {
         return 2;
     }
     llama_backend_init();

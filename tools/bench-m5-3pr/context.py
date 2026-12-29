@@ -35,10 +35,12 @@ def main():
     prompts = [inputs/"t8.txt", inputs/"t7.txt"]
     expected = json.loads((inputs/"manifest.json").read_text())["input"]
     check(all(sha(p) == expected[p.name] for p in prompts), "inputs changed")
+    fixture = args.output/"expert-adapter.gguf"
+    check(not fixture.exists(), "use a fresh directory")
     cmd = [f"DYLD_LIBRARY_PATH={binary}:{Path.home()}/.local/libomp/lib", "DYLD_PRINT_LIBRARIES=1",
            "GGML_METAL_SHARED_BUFFERS_ENABLE=1", "LLAMA_MOE_F_NOCACHE=1", "LLAMA_MOE_IO_PRIORITY=1",
            "LLAMA_MOE_ADAPT_READ=1", "LLAMA_MOE_RETAIN_REUSE=1",
-           str(exe), str(args.models/bench.PACKED), *map(str, prompts)]
+           str(exe), str(args.models/bench.PACKED), *map(str, prompts), str(fixture)]
     with (args.build/"active.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         initial = bench.stable()
@@ -52,6 +54,8 @@ def main():
         log = (args.output/"contexts.log").read_text(errors="replace")
         output = (args.output/"contexts.out").read_text()
         check("tokens=40 matched=40" in output and "after_free=4" in output, "validation incomplete")
+        check(all(f"adapter_phase={phase} expert_count=256" in output for phase in ("prefill", "decode")), "adapter")
+        result["fixture"] = sha(fixture)
         check(not re.search("F_NOCACHE .*failed|failed to set F_NOCACHE|fallback to shared bank|"
                             "out of memory|MTL0_Private", log, re.I), "runtime fallback")
         for marker in ("offloaded 41/41", "MTL0 (Apple M5)", "bypass (F_NOCACHE=1)",
