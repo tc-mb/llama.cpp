@@ -4018,13 +4018,7 @@ const llama_moe_experts_entry * llama_model::moe_experts_entry(const char * tens
     if (!pimpl->moe_experts || !tensor_name) {
         return nullptr;
     }
-    // decode window tensors are named `<name>.dec`; they are views of the same weights and use
-    // the same experts entry, so strip the suffix before the lookup
-    std::string name = tensor_name;
-    if (name.size() > 4 && name.compare(name.size() - 4, 4, ".dec") == 0) {
-        name.resize(name.size() - 4);
-    }
-    return pimpl->moe_experts->find(name.c_str());
+    return pimpl->moe_experts->find(tensor_name);
 }
 
 int32_t llama_model::moe_decode_window() const {
@@ -4037,8 +4031,7 @@ int32_t llama_model::moe_decode_window() const {
     }
 
     // The environment variable takes precedence (for A/B without changing the command line),
-    // then the model parameter. Both empty = off. Both the model layout and the runtime use
-    // this one function, so the window width has a single source of truth.
+    // then the model parameter. Both empty = off.
     const char * s = std::getenv("LLAMA_MOE_DECODE_WINDOW");
     int32_t want;
     if (s && *s) {
@@ -4128,15 +4121,6 @@ std::vector<int32_t> llama_model::moe_layer_windows() const {
         }
     }
     return out;
-}
-
-int32_t llama_model::moe_layer_windows_total() const {
-    const auto w = moe_layer_windows();
-    int32_t sum = 0;
-    for (int32_t x : w) {
-        sum += x;
-    }
-    return sum;
 }
 
 int32_t llama_model::moe_prefetch_slots() const {

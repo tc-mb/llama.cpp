@@ -670,6 +670,8 @@ public:
 
     // page cache policy: last requested F_NOCACHE state (see nocache_mode)
     std::atomic<bool> want_nocache{false};
+    bool logged_nocache[2] = {};
+    bool logged_keep_decode = false;
 
     // per-layer decode window (0 = disabled: shared bank with clear-per-layer)
     int32_t decode_window = 0;
@@ -1430,9 +1432,8 @@ public:
                 }
             }
         }
-        static bool logged[2] = { false, false };
-        if (!logged[on ? 0 : 1]) {
-            logged[on ? 0 : 1] = true;
+        if (!logged_nocache[on]) {
+            logged_nocache[on] = true;
             moe_log("experts read: %s page cache (%s phase)",
                     on ? "bypass" : "use", on ? "prefill" : "decode");
         }
@@ -2504,10 +2505,9 @@ void llama_moe_slot_runtime::process(
             return e && e[0] == '1' && e[1] == '\0';
         }();
         if (keep_decode) {
-            static bool logged = false;
-            if (!logged) {
+            if (!p.logged_keep_decode) {
                 moe_log("decode-cache: keeping window mapping across prefill (LLAMA_MOE_KEEP_DECODE=1)");
-                logged = true;
+                p.logged_keep_decode = true;
             }
         } else {
             for (size_t il = 0; il < p.layers.size(); ++il) {

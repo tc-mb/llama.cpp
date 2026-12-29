@@ -1082,12 +1082,10 @@ struct llama_model {
     bool moe_slot_bank_enabled() const;
     int32_t moe_slot_bank_size() const;
     int32_t moe_experts_layer_count() const;
-    // entry of a routed tensor in the LES expert layout (tolerates the ".dec" suffix of a
-    // decode window view), nullptr when the model has no expert layout
+    // File layout of a logical routed weight, shared by its prefill and decode views.
     const llama_moe_experts_entry * moe_experts_entry(const char * tensor_name) const;
 
     // LES decode window: slots per layer that survive across steps (0 = off).
-    // Single source of truth for both the model tensor layout and the slot runtime.
     int32_t moe_decode_window() const;
     // LES prefill-resident writeback: experts per layer copied from the prefill slots
     // into the layer's decode window after each prefill layer (0 = off).
@@ -1095,7 +1093,6 @@ struct llama_model {
     // Per-layer cache widths, indexed by routed-layer ordinal (dense layers skipped).
     // Uniform moe_decode_window() unless LLAMA_MOE_LAYER_WINDOWS overrides some layers.
     std::vector<int32_t> moe_layer_windows() const;
-    int32_t moe_layer_windows_total() const;
     // Prefetch staging slots per layer (K). Must match the slot runtime's lookahead depth
     // so every `.dec` tensor is decode_window + moe_prefetch_slots() slots wide.
     int32_t moe_prefetch_slots() const;
