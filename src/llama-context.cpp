@@ -674,6 +674,10 @@ llama_context::llama_context(
             }
         }
 
+        if (model.has_packed_experts && (pipeline_parallel || cparams.moe_cache_size == 0 ||
+                cparams.moe_cache_host_size != 0 || cparams.moe_cache_cpu_share != 0.0f)) {
+            throw std::invalid_argument("packed experts require a device MoE cache without CPU share, host tier or pipeline parallelism");
+        }
         cparams.pipeline_parallel = pipeline_parallel;
 
         if (cparams.pipeline_parallel) {
@@ -3782,7 +3786,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     }
 
     const int64_t n_expert    = src->ne[2];
-    const size_t  expert_size = src->nb[2];
+    const size_t  expert_size = dst->nb[2];
 
     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
         st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));

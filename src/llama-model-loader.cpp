@@ -1229,7 +1229,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         auto it = ctx_map.find(key);
         if (it == ctx_map.end()) {
             // one ggml context per buffer type
-            int max_n_tensors = n_tensors;
+            int max_n_tensors = n_tensors + (int) packed.weights.size();
             max_n_tensors += 1;                   // duplicated output tensor
             max_n_tensors += hparams.n_layer()*2; // duplicated rope freq tensors
             if (files.empty()) {
@@ -1499,6 +1499,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     LLAMA_LOG_DEBUG("%s: loading tensor %s\n", __func__, tn.str().c_str());
+    if (!packed.weights.empty() && packed.weights.count(tn.str())) {
+        if (flags & (TENSOR_SKIP | TENSOR_DUPLICATED)) {
+            throw std::runtime_error("unsupported packed projection flags for " + tn.str());
+        }
+        is_lazy = true;
+        return packed.create(*this, ctx_for_buft(lazy_read::buft()), tn.str(), ne);
+    }
     const struct ggml_tensor * cur = check_tensor_dims(tn.str(), ne, !(flags & TENSOR_NOT_REQUIRED), flags & TENSOR_ALLOW_RESHAPE);
     if (cur == NULL) {
         return NULL;

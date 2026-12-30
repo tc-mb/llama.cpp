@@ -830,6 +830,7 @@ struct llama_rope_params {
 };
 
 struct llama_model {
+    bool has_packed_experts = false;
     llm_type type = LLM_TYPE_UNKNOWN;
     llm_arch arch = LLM_ARCH_UNKNOWN;
 

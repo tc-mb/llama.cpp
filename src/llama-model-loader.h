@@ -6,6 +6,7 @@
 #include "llama-arch.h"
 #include "llama-hparams.h"
 #include "llama-mmap.h"
+#include "llama-moe-packed.h"
 
 #include "ggml-cpp.h"
 
@@ -126,6 +127,7 @@ struct llama_model_loader {
         std::set<std::string>                  tensors;
     } lazy;
 
+    llama_moe_packed packed;
     llama_files files;
     llama_ftype ftype;
     llama_fver  fver;

@@ -2027,6 +2027,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         layers.resize(hparams.n_layer_all);
 
+        ml.packed.load(ml, hparams);
+        has_packed_experts = !ml.packed.weights.empty();
+        if (has_packed_experts) {
+            if (moe_slot_bank_enabled() || arch != LLM_ARCH_QWEN35MOE) {
+                throw std::runtime_error("packed cache requires qwen35moe and the regular MoE cache");
+            }
+            ml.lazy.mode = LLAMA_LAZY_MODE_ON;
+        }
+
         if (moe_slot_bank_enabled()) {
             // Keep routed weights in the GGUF mapping, even for tensors below the automatic lazy threshold.
             ml.lazy.mode = LLAMA_LAZY_MODE_ON;
@@ -2217,6 +2226,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             return false;
         }
     }
+
+    ml.packed.bind();
 
     if (use_mmap_buffer) {
         for (size_t idx = 0; idx < ml.mappings.size(); idx++) {

@@ -1876,7 +1876,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     if (new_copy) {
                         ggml_backend_t backend = sched->backends[cur_backend_id];
                         for (int c = 0; c < sched->n_copies; c++) {
-                            struct ggml_tensor * tensor_copy = ggml_dup_tensor_layout(sched->ctx, src);
+                            const bool compact = is_split_host_copy && (src->flags & GGML_TENSOR_FLAG_COMPACT_COPY);
+                            struct ggml_tensor * tensor_copy = compact ? ggml_dup_tensor(sched->ctx, src) : ggml_dup_tensor_layout(sched->ctx, src);
                             if (is_split_host_copy) {
                                 ggml_format_name(tensor_copy, "%s#%s#s%d", ggml_backend_name(backend), src->name, i_split);
                             } else {
@@ -2297,6 +2298,9 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
         return false;
     }
+
+    // A compact copy must never fall back to a byte-for-byte transfer of strided data.
+    GGML_ASSERT(!(input->flags & GGML_TENSOR_FLAG_COMPACT_COPY));
 
     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface

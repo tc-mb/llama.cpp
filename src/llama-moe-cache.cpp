@@ -1,4 +1,5 @@
 #include "llama-moe-cache.h"
+#include "llama-moe-packed.h"
 
 #include "llama-ext.h"
 #include "llama-graph.h"
@@ -37,6 +38,7 @@
 #elif defined(__APPLE__)
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #elif defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -66,7 +68,7 @@ bool llama_moe_cache::same_layout(const ggml_tensor * a, const ggml_tensor * b) 
 
 ggml_tensor * llama_moe_cache::create_bank(ggml_context * ctx, const ggml_tensor * w, int64_t n_slots) {
     ggml_tensor * bank = ggml_new_tensor_3d(ctx, w->type, w->ne[0], w->ne[1], n_slots);
-    GGML_ASSERT(bank->nb[2] == w->nb[2]);
+    GGML_ASSERT(bank->nb[2] == llama_moe_projection_bytes(w));
     return bank;
 }
 
@@ -850,6 +852,100 @@ struct moe_cache_reader {
 #endif
     }
 
+    size_t packed_fills = 0;
+    size_t packed_warm = 0;
+    size_t packed_projections = 0;
+
+#ifdef __APPLE__
+    struct packed_read {
+        int fd;
+        size_t offset;
+        std::array<iovec, 3> iov;
+        int count;
+
+        bool run() {
+            auto * cur = iov.data();
+            while (count > 0) {
+                const ssize_t n = preadv(fd, cur, count, (off_t) offset);
+                if (n < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (n <= 0) {
+                    return false;
+                }
+                offset += n;
+                size_t got = n;
+                while (count > 0 && got >= cur->iov_len) {
+                    got -= cur->iov_len;
+                    ++cur;
+                    --count;
+                }
+                if (got) {
+                    cur->iov_base = (uint8_t *) cur->iov_base + got;
+                    cur->iov_len -= got;
+                }
+            }
+            return true;
+        }
+    };
+    std::vector<packed_read> packed;
+#endif
+
+    // The LRU still selects the slots. Only the transfer, not the layout of the banks, changes.
+    size_t upload_packed(ggml_backend_t backend, const std::vector<ggml_tensor *> & weights,
+            const std::vector<ggml_tensor *> & banks, const std::vector<moe_cache_lru::fill> & plan, bool warm) {
+#ifdef __APPLE__
+        if (plan.empty()) {
+            return 0;
+        }
+        GGML_ASSERT(weights.size() <= 3 && weights.size() == banks.size());
+        const auto * carrier = weights.front()->view_src;
+        const auto * f = find((const uint8_t *) carrier->data, ggml_nbytes(carrier));
+        GGML_ASSERT(f != nullptr);
+        const size_t base = (const uint8_t *) carrier->data - f->addr;
+        const size_t stride = carrier->ne[0];
+        std::array<size_t, 3> order = {0, 1, 2};
+        std::sort(order.begin(), order.begin() + weights.size(), [&](size_t a, size_t b) {
+            return weights[a]->view_offs < weights[b]->view_offs;
+        });
+        packed.clear();
+        packed.reserve(plan.size());
+        for (const auto & fill : plan) {
+            packed_read job = { f->fd, base + stride*fill.expert, {}, (int) weights.size() };
+            size_t offset = 0;
+            for (size_t i = 0; i < weights.size(); ++i) {
+                const size_t ip = order[i];
+                const auto * w = weights[ip];
+                auto * dst = banks[ip];
+                GGML_ASSERT(w->view_src == carrier && w->view_offs == offset && dst->data && fill.slot >= 0 &&
+                        fill.slot < dst->ne[2] && fill.expert >= 0 && fill.expert < w->ne[2]);
+                job.iov[i] = { (uint8_t *) dst->data + fill.slot*dst->nb[2], dst->nb[2] };
+                offset += dst->nb[2];
+            }
+            GGML_ASSERT(offset == stride);
+            packed.push_back(job);
+        }
+        ggml_backend_synchronize(backend);
+        std::unique_lock<std::mutex> lock(mutex);
+        state.assign(packed.size(), 0);
+        n_taken = 0;
+        n_ready = packed.size();
+        cv_work.notify_all();
+        cv_done.wait(lock, [&] { return std::find(state.begin(), state.end(), 0) == state.end(); });
+        if (std::find(state.begin(), state.end(), 2) != state.end()) {
+            packed.clear();
+            throw std::runtime_error("packed expert read failed");
+        }
+        (warm ? packed_warm : packed_fills) += packed.size();
+        bytes += stride*packed.size();
+        packed.clear();
+        return stride*plan.size();
+#else
+        GGML_UNUSED(backend); GGML_UNUSED(weights); GGML_UNUSED(banks); GGML_UNUSED(plan); GGML_UNUSED(warm);
+        throw std::runtime_error("packed MoE cache needs shared Metal");
+#endif
+    }
+
     void worker() {
         std::unique_lock<std::mutex> lock(mutex);
         for (;;) {
@@ -858,9 +954,19 @@ struct moe_cache_reader {
                 return;
             }
             const size_t i = n_taken++;
-            const piece p = pieces[i];
-            lock.unlock();
-            const bool res = read_piece(p);
+            bool res;
+#ifdef __APPLE__
+            if (!packed.empty()) {
+                auto job = packed[i];
+                lock.unlock();
+                res = job.run();
+            } else
+#endif
+            {
+                const piece p = pieces[i];
+                lock.unlock();
+                res = read_piece(p);
+            }
             lock.lock();
             state[i] = res ? 1 : 2;
             cv_done.notify_all();
@@ -1440,6 +1546,13 @@ struct llama_moe_cache::impl {
             throw std::runtime_error("MoE cache requires a MoE model");
         }
 
+        if (model.has_packed_experts) {
+            const char * name = ggml_backend_buft_name(devices.front().buft);
+            if (devices.size() != 1 || !name || strncmp(name, "MTL", 3) || strstr(name, "_Private") || host_size || cpu_share != 0) {
+                throw std::runtime_error("packed cache requires one shared Metal backend and no host tier or CPU share");
+            }
+        }
+
         // the largest ubatch that no device offloads from the host experts
         borrow_n_tokens = (uint32_t) max_batch;
         while (borrow_n_tokens > 0 && offloads(borrow_n_tokens)) {
@@ -1515,7 +1628,7 @@ struct llama_moe_cache::impl {
             it->n_scalar += n_scalar;
             it->host = it->host && std::all_of(experts.begin(), experts.end(), [](const ggml_tensor * t) { return ggml_backend_buffer_is_host(t->buffer); });
             for (size_t ip = 0; ip < experts.size(); ++ip) {
-                const size_t bytes = ggml_nbytes(experts[ip]) +
+                const size_t bytes = llama_moe_projection_bytes(experts[ip])*experts[ip]->ne[2] +
                     (scale_rows[ip][0] + scale_rows[ip][1]) * experts[ip]->ne[2] * sizeof(float);
                 it->host_bytes += bytes;
                 devices[id].host_bytes += bytes;
@@ -1541,7 +1654,7 @@ struct llama_moe_cache::impl {
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
             size_t res = 0;
             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
-                res += GGML_PAD(g.ref[ip]->nb[2]*(n_slots + n_zero + 1), alignment);
+                res += GGML_PAD(llama_moe_projection_bytes(g.ref[ip])*(n_slots + n_zero + 1), alignment);
                 for (int64_t rows : g.scale_rows[ip]) {
                     if (rows > 0) {
                         res += GGML_PAD(rows*sizeof(float)*(n_slots + n_zero + 1), alignment);
@@ -1612,7 +1725,7 @@ struct llama_moe_cache::impl {
         // and the trace needs the selected experts on the host
         // LLAMA_MOE_CACHE_IN_GRAPH=0 keeps the lookup of the host for all ubatches
         const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
-        bool in_graph = trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
+        bool in_graph = !model.has_packed_experts && trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
 
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
@@ -1627,7 +1740,7 @@ struct llama_moe_cache::impl {
                 g.n_slots++;
             }
             if (g.n_slots < n_expert_used) {
-                if (!g.host) {
+                if (model.has_packed_experts || !g.host) {
                     throw std::runtime_error("MoE cache budget is too small for the experts that are not in host memory");
                 }
                 LLAMA_LOG_WARN("%s: MoE cache budget is too small for %zu layers, they are not cached\n", __func__, g.layers.size());
@@ -1850,7 +1963,9 @@ struct llama_moe_cache::impl {
             const size_t mem_before = llama_moe_cache_mem_available();
             size_t newly_pinned = 0;
             for (const auto & [reg, experts] : reg_experts) {
-                newly_pinned += pins.pin(model, reg, experts, mappings);
+                if (!model.has_packed_experts) {
+                    newly_pinned += pins.pin(model, reg, experts, mappings);
+                }
             }
 
             // when the unpinned mmap'd experts do not fit in the remaining page cache, read them with direct I/O
@@ -1865,7 +1980,7 @@ struct llama_moe_cache::impl {
                     const uint8_t * data = (const uint8_t *) t->data;
                     for (const auto & m : mappings) {
                         if (data >= (const uint8_t *) m.addr && data + ggml_nbytes(t) <= (const uint8_t *) m.addr + m.size) {
-                            mapped += ggml_nbytes(t);
+                            mapped += llama_moe_projection_bytes(t)*t->ne[2];
                             break;
                         }
                     }
@@ -1910,6 +2025,25 @@ struct llama_moe_cache::impl {
                     reader = std::make_unique<moe_cache_reader>(model, cache_backends);
                     if (reader->stages.empty()) {
                         reader.reset();
+                    }
+                }
+            }
+        }
+
+        if (model.has_packed_experts) {
+            if (!reader || devices.size() != 1) {
+                throw std::runtime_error("packed cache needs one shared Metal device and LLAMA_MOE_CACHE_DIRECT_IO=1");
+            }
+            for (const auto & l : layers) {
+                if (l.ig < 0 || l.experts.empty()) {
+                    throw std::runtime_error("packed cache requires all MoE layers on one device");
+                }
+                for (auto * w : l.experts) {
+                    if (model.w_scales.get(w) || model.w_scales.get_input(w)) {
+                        throw std::runtime_error("packed MoE cache does not support separate scale tensors");
+                    }
+                    if (!llama_moe_packed_weight(w) || pins.has(w) || !reader->find((const uint8_t *) w->data, ggml_nbytes(w))) {
+                        throw std::runtime_error("packed cache requires all expert weights in direct I/O mappings");
                     }
                 }
             }
@@ -2952,10 +3086,17 @@ struct llama_moe_cache::impl {
         size_t bytes = 0;
         const bool use_host_cache = !fills.empty() && prepare_host_cache(pil, g, fills);
         const group & gt = host_tier(g);
+        const bool packed = llama_moe_packed_weight(l.experts.front());
+        if (packed) {
+            bytes += reader->upload_packed(backend, l.experts, g.banks, fills, false);
+        }
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
             const size_t expert_size = w->nb[2];
+            if (packed) {
+                continue;
+            }
             if (use_host_cache) {
                 const int32_t * slots_host = gt.host_lru.slot_map[pil];
                 llama_moe_cache_for_each_host_fill_run(fills, host_miss, slots_host, gt.host_chunk_slots, false,
@@ -3108,7 +3249,7 @@ struct llama_moe_cache::impl {
         // slot_bytes leaves out the alignment and padding of the banks, the sizing margin covers them
         size_t slot_bytes = 0;
         for (size_t ip = 0; ip < gs.ref.size(); ++ip) {
-            slot_bytes += gs.ref[ip]->nb[2] + (gs.scale_rows[ip][0] + gs.scale_rows[ip][1])*sizeof(float);
+            slot_bytes += llama_moe_projection_bytes(gs.ref[ip]) + (gs.scale_rows[ip][0] + gs.scale_rows[ip][1])*sizeof(float);
         }
         const int32_t n_keep = (gs.n_slots + n_expert - 1)/n_expert; // enough layers for the slots of the source
         if (n_layers - n_keep < 1) {
@@ -3322,11 +3463,22 @@ struct llama_moe_cache::impl {
             }
             layer & l = layers[il];
             const int32_t count = std::min<int32_t>(n_expert, g.n_slots - slot);
+            const bool packed = llama_moe_packed_weight(l.experts.front());
+            if (packed) {
+                std::vector<moe_cache_lru::fill> plan;
+                for (int32_t e = 0; e < count; ++e) {
+                    plan.push_back({ e, slot + e });
+                }
+                group_bytes += reader->upload_packed(backend, l.experts, g.banks, plan, true);
+            }
             for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                 const ggml_tensor * w    = l.experts[ip];
                 ggml_tensor       * bank = g.banks[ip];
                 const size_t expert_size = w->nb[2];
                 const bool use_reader = reader && !pins.has(w);
+                if (packed) {
+                    continue;
+                }
                 if (!g.host) {
                     read_upload(w, 0, bank, (size_t) slot*expert_size, (size_t) count*expert_size);
                 } else if (use_reader) {
@@ -3422,6 +3574,10 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
         }
         if (reader) {
+            if (reader->packed_warm || reader->packed_fills || reader->packed_projections) {
+                LLAMA_LOG_INFO("llama_moe_cache: packed preadv warm=%zu fills=%zu large_projection_ranges=%zu\n",
+                        reader->packed_warm, reader->packed_fills, reader->packed_projections);
+            }
             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
         }
         if (stats_tier.hits + stats_tier.misses > 0) {
@@ -3872,6 +4028,18 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor 
 }
 
 bool llama_moe_cache::upload_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {
+    if (llama_moe_packed_weight(w)) {
+        // Large batches request one projection at a time, including a possible tail for the next expert.
+        const size_t matrix = dst->nb[2];
+        GGML_ASSERT(pimpl->reader && offset % matrix == 0 && matrix == llama_moe_projection_bytes(w));
+        for (size_t pos = offset; pos < offset + size; pos += matrix) {
+            const size_t n = std::min(matrix, offset + size - pos);
+            const auto * src = (const uint8_t *) w->data + (pos / matrix)*w->nb[2];
+            pimpl->uploads.push_back({ dst, pos, src, n });
+            ++pimpl->reader->packed_projections;
+        }
+        return true;
+    }
     if (pimpl->upload_experts(backend, w, dst, offset, size)) {
         return true;
     }
@@ -3926,7 +4094,7 @@ size_t llama_moe_cache::host_experts_size(const llama_model & model) {
             continue;
         }
         for (size_t ip = 0; ip < experts.size(); ++ip) {
-            res += ggml_nbytes(experts[ip]);
+            res += llama_moe_projection_bytes(experts[ip])*experts[ip]->ne[2];
             for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                 const ggml_tensor * scale = scales[ip][k];
                 if (scale != nullptr && ggml_nelements(scale) > 1) {
