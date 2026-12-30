@@ -856,6 +856,7 @@ struct moe_cache_reader {
     size_t packed_warm = 0;
     size_t packed_projections = 0;
     size_t packed_single_projections = 0;
+    size_t packed_padding_ranges = 0;
 
 #ifdef __APPLE__
     struct packed_read {
@@ -3584,8 +3585,9 @@ struct llama_moe_cache::impl {
         }
         if (reader) {
             if (reader->packed_warm || reader->packed_fills || reader->packed_projections || reader->packed_single_projections) {
-                LLAMA_LOG_INFO("llama_moe_cache: packed preadv warm=%zu fills=%zu large_projection_ranges=%zu single_token_projection_ranges=%zu\n",
-                        reader->packed_warm, reader->packed_fills, reader->packed_projections, reader->packed_single_projections);
+                LLAMA_LOG_INFO("llama_moe_cache: packed preadv warm=%zu fills=%zu large_projection_ranges=%zu single_token_projection_ranges=%zu zero_padding_ranges=%zu\n",
+                        reader->packed_warm, reader->packed_fills, reader->packed_projections,
+                        reader->packed_single_projections, reader->packed_padding_ranges);
             }
             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
         }
@@ -4043,6 +4045,14 @@ bool llama_moe_cache::upload_experts(ggml_backend_t backend, const ggml_tensor *
         GGML_ASSERT(pimpl->reader && offset % matrix == 0 && matrix == llama_moe_projection_bytes(w));
         for (size_t pos = offset; pos < offset + size; pos += matrix) {
             const size_t n = std::min(matrix, offset + size - pos);
+            if (n < matrix) {
+                // The scheduler pads the last selected expert into the next unused slot.
+                static const uint8_t zeros[512] = {};
+                GGML_ASSERT(n <= sizeof(zeros));
+                ggml_backend_tensor_set_async(backend, dst, zeros, pos, n);
+                ++pimpl->reader->packed_padding_ranges;
+                break;
+            }
             const auto * src = (const uint8_t *) w->data + (pos / matrix)*w->nb[2];
             pimpl->uploads.push_back({ dst, pos, src, n });
             ++pimpl->reader->packed_projections;
