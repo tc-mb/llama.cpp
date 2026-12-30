@@ -7,7 +7,20 @@
 #include <vector>
 
 struct llama_model;
+struct llama_model_params;
 struct llama_moe_experts_entry;
+
+// Resolved once per context, before allocating the banks. Layer widths exclude prefetch slots.
+struct llama_moe_slot_config {
+    int32_t bank_size        = 0;
+    int32_t decode_window    = 0;
+    int32_t prefetch_slots   = 0;
+    int32_t prefill_resident = 0;
+    std::vector<int32_t> layer_windows;
+
+    static llama_moe_slot_config resolve(const llama_model_params & params, int32_t n_layers, int32_t n_expert, int32_t n_used);
+    static uint32_t limit_ubatch(const llama_model & model, uint32_t n_ubatch);
+};
 
 // LES (Lookahead Expert Scheduling) MoE slot runtime.
 //
@@ -29,7 +42,7 @@ public:
         std::vector<binding> bindings;
     };
 
-    llama_moe_slot_runtime(const llama_model & model, std::vector<window> windows);
+    llama_moe_slot_runtime(const llama_model & model, const llama_moe_slot_config & config, std::vector<window> windows);
     ~llama_moe_slot_runtime();
 
     llama_moe_slot_runtime(const llama_moe_slot_runtime &) = delete;

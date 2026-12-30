@@ -525,6 +525,93 @@ struct lookahead_expert_prefetch {
 
 } // namespace
 
+llama_moe_slot_config llama_moe_slot_config::resolve(
+        const llama_model_params & params, int32_t n_layers, int32_t n_expert, int32_t n_used) {
+    llama_moe_slot_config config;
+    config.bank_size = params.moe_slot_bank;
+    if (n_layers <= 0 || config.bank_size <= 0) {
+        return config;
+    }
+
+    // An explicit zero overrides the parameter. Only "auto" divides the bank by the layer count.
+    int32_t width = params.moe_decode_window;
+    if (const char * s = std::getenv("LLAMA_MOE_DECODE_WINDOW"); s && *s) {
+        width = std::strcmp(s, "auto") == 0 ? config.bank_size / n_layers : std::atoi(s);
+    }
+    if (width <= 0) {
+        return config;
+    }
+
+    // One step must fit, and Metal mul_mat_id supports at most 1024 experts per tensor.
+    const int32_t lo = std::max(1, n_used);
+    if (width < lo) {
+        LLAMA_LOG_WARN("moe_decode_window: MoE decode window %d < n_expert_used %d, clamped up\n", width, lo);
+    }
+    config.decode_window = std::min(std::max(width, lo), 1024);
+    const char * resident = std::getenv("LLAMA_MOE_PREFILL_RESIDENT");
+    const int32_t want = resident && *resident ? std::atoi(resident) : params.moe_prefill_resident;
+    config.prefill_resident = std::clamp(want, 0, config.decode_window);
+
+    // Reserve room for demand reads even when a bank contains multiple expert sets.
+    if (moe_env_on("LLAMA_MOE_LOOKAHEAD_PREFETCH", true)) {
+        int k = 8;
+        if (const char * depth = std::getenv("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH")) {
+            const int v = std::atoi(depth);
+            if (v >= 0 && v <= lookahead_expert_prefetch::kMaxDepth) {
+                k = v;
+            }
+        }
+        const int32_t view = n_expert > 0 && config.bank_size >= 2*n_expert ? n_expert : config.bank_size;
+        if (view >= 2*k + 8) {
+            config.prefetch_slots = k;
+        }
+    }
+
+    // Overrides are indexed by routed layer, skipping any leading dense layers.
+    config.layer_windows.assign(n_layers, config.decode_window);
+    const char * p = std::getenv("LLAMA_MOE_LAYER_WINDOWS");
+    while (p && *p) {
+        p += std::strspn(p, " ,");
+        char * end = nullptr;
+        const long il = std::strtol(p, &end, 10);
+        if (end == p || *end != ':') {
+            break;
+        }
+        p = end + 1;
+        const long w = std::strtol(p, &end, 10);
+        if (end == p) {
+            break;
+        }
+        p = end;
+        if (il >= 0 && il < n_layers && w > 0) {
+            config.layer_windows[il] = (int32_t) std::min<long>(std::max<long>(w, lo), 1024);
+        }
+    }
+    return config;
+}
+
+uint32_t llama_moe_slot_config::limit_ubatch(const llama_model & model, uint32_t n_ubatch) {
+    const uint32_t bank = model.moe_slot_bank_size();
+    const uint32_t n_exp = model.hparams.n_expert;
+    if (bank == 0 || bank >= n_exp) {
+        return n_ubatch;
+    }
+    // A small bank must fit the worst-case union of all routed experts in one ubatch.
+    const uint32_t n_used = std::max<uint32_t>(1, model.hparams.n_expert_used());
+    uint32_t limit = std::max(1u, bank / n_used);
+    if (const char * s = std::getenv("LLAMA_MOE_UB_MAX")) {
+        const int v = std::atoi(s);
+        if (v > 0) {
+            limit = std::max(limit, (uint32_t) v);
+        }
+    }
+    if (n_ubatch > limit) {
+        LLAMA_LOG_WARN("llama_context: n_ubatch %u -> %u (MoE slot bank %u < %u experts, top-%u)\n",
+                n_ubatch, limit, bank, n_exp, n_used);
+    }
+    return std::min(n_ubatch, limit);
+}
+
 class llama_moe_slot_runtime::impl {
 public:
     struct map_userdata {
@@ -704,10 +791,10 @@ public:
     std::unordered_map<std::string, moe_file> fds;
     std::mutex fd_mutex;
 
-    impl(const llama_model & model, std::vector<window> & windows) :
+    impl(const llama_model & model, const llama_moe_slot_config & config, std::vector<window> & windows) :
         model(model),
         n_expert((int32_t) model.hparams.n_expert),
-        n_slots(model.moe_slot_bank_size()),
+        n_slots(config.bank_size),
         layers(model.layers.size()),
         userdata(model.layers.size()),
         predicted(model.layers.size()) {
@@ -742,6 +829,8 @@ public:
         if (n_enabled == 0) {
             throw std::runtime_error("MoE slot runtime: model has no routed expert layers");
         }
+        decode_window = config.decode_window;
+        prefetch_slots = config.prefetch_slots;
         const int32_t usable_min = resolve_decode_window();
         bind_records();
         if (decode_window > 0) {
@@ -806,7 +895,7 @@ public:
         // otherwise keeping the mapping across the prefill->decode switch would read stale
         // bytes silently.
         {
-            promote_budget = model.moe_prefill_resident();
+            promote_budget = config.prefill_resident;
             promote_src_any = windows_disjoint_from_bank();
             if (model.arch == LLM_ARCH_QWEN35MOE && first_moe_layer == 0 && decode_window > 0 &&
                     n_slots == n_expert && layers[0].window_width < n_expert && promote_src_any &&
@@ -964,13 +1053,10 @@ public:
 
     // Limit the batch width and return the same usable slot count for prefill writeback.
     int32_t resolve_decode_window() {
-        const int32_t want = model.moe_decode_window();
-        if (want < 1) {
+        if (decode_window < 1) {
             moe_log("decode-cache: off (--moe-decode-window / LLAMA_MOE_DECODE_WINDOW not set)");
             return 0;
         }
-        decode_window = want;
-        prefetch_slots = model.moe_prefetch_slots();
         {
             // Default unified LRU: prefetch and the cache share the whole window (c + K).
             // LLAMA_MOE_PREFETCH_UNIFIED=0 falls back to the partitioned layout (A/B only).
@@ -2135,8 +2221,9 @@ void llama_moe_slot_runtime::map_custom_lookahead_only(
     p->arm_lookahead(target, ids);
 }
 
-llama_moe_slot_runtime::llama_moe_slot_runtime(const llama_model & model, std::vector<window> windows) :
-    pimpl(std::make_unique<impl>(model, windows)) {
+llama_moe_slot_runtime::llama_moe_slot_runtime(
+        const llama_model & model, const llama_moe_slot_config & config, std::vector<window> windows) :
+    pimpl(std::make_unique<impl>(model, config, windows)) {
     for (auto & item : pimpl->userdata) {
         item.runtime = this;
     }

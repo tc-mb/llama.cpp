@@ -19,6 +19,7 @@ struct llama_ubatch;
 struct llama_model_loader;
 struct llama_model;
 struct llama_moe_experts_entry;
+struct llama_moe_slot_config;
 
 // available models
 enum llm_type {
@@ -1081,17 +1082,7 @@ struct llama_model {
     // File layout of a logical routed weight, shared by its prefill and decode views.
     const llama_moe_experts_entry * moe_experts_entry(const char * tensor_name) const;
 
-    // LES decode window: slots per layer that survive across steps (0 = off).
-    int32_t moe_decode_window() const;
-    // LES prefill-resident writeback: experts per layer copied from the prefill slots
-    // into the layer's decode window after each prefill layer (0 = off).
-    int32_t moe_prefill_resident() const;
-    // Per-layer cache widths, indexed by routed-layer ordinal (dense layers skipped).
-    // Uniform moe_decode_window() unless LLAMA_MOE_LAYER_WINDOWS overrides some layers.
-    std::vector<int32_t> moe_layer_windows() const;
-    // Prefetch staging slots per layer (K). Must match the slot runtime's lookahead depth
-    // so each layer reserves its requested capacity plus the prefetch slots.
-    int32_t moe_prefetch_slots() const;
+    llama_moe_slot_config moe_slot_config() const;
 
     ggml_backend_buffer_type_t select_buft(int il) const;
 

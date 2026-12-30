@@ -381,31 +381,8 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
-    // A prefill ubatch picks up to n_expert_used experts per token, so one layer may need
-    // n_ubatch * n_expert_used distinct experts at once. When the LES slot bank holds fewer
-    // slots than experts they may not fit, and the slot runtime would throw in the middle of
-    // the graph. Cap n_ubatch at bank / n_expert_used. A bank that holds every expert needs
-    // no cap.
     if (model.moe_slot_bank_enabled()) {
-        const uint32_t bank   = (uint32_t) model.moe_slot_bank_size();
-        const uint32_t n_exp  = model.hparams.n_expert;
-        const uint32_t n_used = std::max<uint32_t>(1, model.hparams.n_expert_used());
-        if (bank < n_exp) {
-            uint32_t ub_max = std::max<uint32_t>(1, bank / n_used);
-            // LLAMA_MOE_UB_MAX overrides the worst-case cap (only raise it together with a
-            // bank that can hold the whole batch, otherwise the graph still throws)
-            if (const char * ub_env = std::getenv("LLAMA_MOE_UB_MAX")) {
-                const int v = std::atoi(ub_env);
-                if (v > 0 && (uint32_t) v > ub_max) {
-                    ub_max = (uint32_t) v;
-                }
-            }
-            if (cparams.n_ubatch > ub_max) {
-                LLAMA_LOG_WARN("%s: n_ubatch %u -> %u (MoE slot bank %u < %u experts, top-%u)\n",
-                        __func__, cparams.n_ubatch, ub_max, bank, n_exp, n_used);
-                cparams.n_ubatch = ub_max;
-            }
-        }
+        cparams.n_ubatch = llama_moe_slot_config::limit_ubatch(model, cparams.n_ubatch);
     }
 
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;

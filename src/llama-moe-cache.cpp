@@ -3458,10 +3458,10 @@ static ggml_backend_buffer_type_t slot_buffer_type(ggml_backend_dev_t dev) {
 }
 
 void llama_moe_cache::impl::init_windows(const llama_model & model, const std::vector<ggml_backend_t> & backends, bool no_alloc) {
-    const int32_t n_slots = model.moe_slot_bank_size();
-    const int32_t width   = model.moe_decode_window();
-    const int32_t extra   = width > 0 ? model.moe_prefetch_slots() : 0;
-    const auto widths     = model.moe_layer_windows();
+    const auto config = model.moe_slot_config();
+    const int32_t n_slots = config.bank_size;
+    const int32_t width   = config.decode_window;
+    const auto & widths   = config.layer_windows;
     std::vector<llama_moe_slot_runtime::window> windows(layers.size());
 
     ctx_host = init_ctx(layers.size());
@@ -3476,7 +3476,7 @@ void llama_moe_cache::impl::init_windows(const llama_model & model, const std::v
         }
         // Window overrides are indexed by routed layer, excluding any leading dense layers.
         if (width > 0) {
-            layers[il].window_width = (routed < widths.size() ? widths[routed] : width) + extra;
+            layers[il].window_width = (routed < widths.size() ? widths[routed] : width) + config.prefetch_slots;
         }
         ++routed;
         create_slot_map(il, model.hparams.n_expert);
@@ -3577,7 +3577,7 @@ void llama_moe_cache::impl::init_windows(const llama_model & model, const std::v
             }
         }
     }
-    installer = std::make_unique<llama_moe_slot_runtime>(model, std::move(windows));
+    installer = std::make_unique<llama_moe_slot_runtime>(model, config, std::move(windows));
     LLAMA_LOG_INFO("%s: MoE slot bank %zu groups, %.2f MiB resident; %d prefill windows%s\n",
             __func__, groups.size(), resident / 1024.0 / 1024.0, n_views,
             width > 0 ? format(", %d decode windows (c=%d, layer widths %s)", n_views, width,
