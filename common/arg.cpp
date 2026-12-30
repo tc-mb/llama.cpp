@@ -1339,6 +1339,9 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
             common_params_print_completion(ctx_arg);
             exit(0);
         }
+        if (ctx_arg.params.moe_slot_bank > 0 && (ctx_arg.params.moe_cache_host_size != 0 || ctx_arg.params.moe_cache_cpu_share != 0.0f)) {
+            throw std::invalid_argument("--moe-slot-bank requires --moe-cache-host-mib 0 and --moe-cache-cpu-share 0");
+        }
         if (ctx_arg.params.moe_cache_host_size > 0 && ctx_arg.params.moe_cache_size == 0 && !ctx_arg.params.moe_cache_fit) {
             throw std::invalid_argument("--moe-cache-host-mib requires --moe-cache-mib or --moe-cache-fit");
         }

@@ -8,6 +8,7 @@
 #include <vector>
 
 struct llama_model;
+class llama_moe_slot_runtime;
 struct llm_graph_context;
 struct llama_test_moe_cache_borrow_info;
 struct llama_test_moe_cache_host_info;
@@ -67,12 +68,15 @@ public:
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t host_size);
     ~llama_moe_cache();
 
+    // Non-owning access for model-specific lookahead inputs.
+    llama_moe_slot_runtime * slot_runtime() const;
+
     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
     static bool required(const llama_model & model);
 
     // the experts of w in the cache of the device of layer il, nullptr if w is not cached there
     // for borrowed layers, the banks of the graph being built, nullptr if it has none
-    ggml_tensor * get_experts(const ggml_tensor * w, int32_t il) const;
+    ggml_tensor * get_experts(const ggml_tensor * w, int32_t il, bool decode = false) const;
 
     // the experts of w in the caches of all devices
     std::vector<ggml_tensor *> get_experts_all(const ggml_tensor * w) const;

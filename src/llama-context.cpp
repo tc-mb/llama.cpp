@@ -703,13 +703,8 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
-        if (cparams.moe_cache_size > 0) {
-            if (model.moe_slot_bank_enabled()) {
-                throw std::runtime_error("--moe-cache-mib cannot be combined with --moe-slot-bank (the official MoE cache and the LES slot runtime are mutually exclusive)");
-            }
+        if (cparams.moe_cache_size > 0 || model.moe_slot_bank_enabled()) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_cache_host_size);
-        } else if (model.moe_slot_bank_enabled()) {
-            moe_slots = std::make_unique<llama_moe_slot_runtime>(model);
         } else if (llama_moe_cache::required(model)) {
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
@@ -743,11 +738,8 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
-    // the MoE cache reads its counters from the devices
+    // Stop the installer and read cache counters before releasing the backends.
     moe_cache.reset();
-
-    // stop the slot runtime threads and close the experts file before the backend buffers are released
-    moe_slots.reset();
 
     // the children allocate their graphs in the compute buffers of this context, they must be freed first
     GGML_ASSERT(ctx_children.empty());
@@ -3699,6 +3691,7 @@ llm_graph_params llama_context::graph_params(
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype) const {
+    const auto * slots = moe_cache ? moe_cache->slot_runtime() : nullptr;
     return {
         /*.model       =*/ &model,
         /*.cparams     =*/ cparams,
@@ -3711,13 +3704,7 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
-        /*.moe_slots   =*/ moe_slots.get(),
-        // LES phase: matches the slot runtime's window_mode exactly (same window_max_rows).
-        // It decides both which slot region the runtime writes and which tensor set the graph
-        // uses (per-layer `.dec` views vs the shared prefill views); a mismatch would run a
-        // layer against the wrong slot segment and silently read wrong expert weights.
-        /*.moe_decode_phase =*/ moe_slots != nullptr && moe_slots->decode_window() > 0 &&
-                                ubatch.n_tokens <= (uint32_t) moe_slots->window_max_rows(),
+        /*.moe_decode_phase =*/ slots && slots->decode_window() > 0 && ubatch.n_tokens <= (uint32_t) slots->window_max_rows(),
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
@@ -4857,11 +4844,6 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
     }
     if (moe_cache) {
         for (const auto & [buft, size] : moe_cache->memory_breakdown()) {
-            ret[buft].context += size;
-        }
-    }
-    if (moe_slots) {
-        for (const auto & [buft, size] : moe_slots->memory_breakdown()) {
             ret[buft].context += size;
         }
     }

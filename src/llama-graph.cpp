@@ -1811,7 +1811,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
-    moe_slots        (params.moe_slots),
+    moe_slots        (moe_cache ? moe_cache->slot_runtime() : nullptr),
     moe_decode_phase (params.moe_decode_phase),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
@@ -2079,7 +2079,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     // the experts in the MoE cache are selected by their slots
     ggml_tensor * res = slots == nullptr ?
         ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
-        ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w, il) : w, cur_mm, slots,
+        ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w, il, moe_decode_phase) : w, cur_mm, slots,
             w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT, il) : w_s) : nullptr,
             x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT,  il) : x_s) : nullptr);
 
@@ -2706,19 +2706,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
     ggml_build_forward_expand(gf, cur);
 
-    // The slot op installs the selected experts before the matmuls. Keep the router IDs for biases and LoRA.
-    ggml_tensor * slots = nullptr;
-    if (moe_slots && moe_slots->uses_layer(il)) {
-        slots = moe_slots->build_slot_ids_tensor(ctx0, selected_experts, il);
-        cb(slots, "ffn_moe_slots", il);
-
-        up_exps      = moe_slots->get_experts(up_exps,      il, moe_decode_phase);
-        gate_exps    = moe_slots->get_experts(gate_exps,    il, moe_decode_phase);
-        down_exps    = moe_slots->get_experts(down_exps,    il, moe_decode_phase);
-        gate_up_exps = moe_slots->get_experts(gate_up_exps, il, moe_decode_phase);
-    }
-
-    // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
 
@@ -2891,7 +2878,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     };
 
     ggml_tensor * experts = cache.slots == nullptr ?
-        build_experts(cur, selected_experts, slots, slots == nullptr) :
+        build_experts(cur, selected_experts, nullptr, true) :
         moe_cache->build_experts(*this, cache, cur, selected_experts,
                 [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
                     return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);

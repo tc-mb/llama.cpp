@@ -3,10 +3,11 @@
 #include "ggml-backend.h"
 
 #include <cstdint>
-#include <map>
 #include <memory>
+#include <vector>
 
 struct llama_model;
+struct llama_moe_experts_entry;
 
 // LES (Lookahead Expert Scheduling) MoE slot runtime.
 //
@@ -15,7 +16,20 @@ struct llama_model;
 // bytes of an expert directly into the slot tensors, with no staging copy.
 class llama_moe_slot_runtime {
 public:
-    explicit llama_moe_slot_runtime(const llama_model & model);
+    struct binding {
+        const ggml_tensor * weight;
+        ggml_tensor * prefill;
+        ggml_tensor * window;
+        const llama_moe_experts_entry * entry;
+    };
+
+    // The cache owns the tensors and the host slot map. Only the installer updates the map.
+    struct window {
+        ggml_tensor * slot_map = nullptr;
+        std::vector<binding> bindings;
+    };
+
+    llama_moe_slot_runtime(const llama_model & model, std::vector<window> windows);
     ~llama_moe_slot_runtime();
 
     llama_moe_slot_runtime(const llama_moe_slot_runtime &) = delete;
@@ -26,8 +40,6 @@ public:
 
     // The view used by both the slot installer and the expert matmul in this context.
     ggml_tensor * get_experts(const ggml_tensor * w, int layer, bool decode) const;
-
-    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
     // Wrap the expert ids tensor with a CPU custom op that maps expert ids to slot ids and
     // installs the missing experts before the matmul runs.
