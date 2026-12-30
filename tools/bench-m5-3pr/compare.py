@@ -63,8 +63,10 @@ def les_cache_blocks(fixed=False, rounds=3):
             yield case, r, order[::-1] if (r+i) % 2 else order
 
 
-def update_blocks(rounds=3):
+def update_blocks(rounds=3, reverse_4k=False):
     for case, r, order in les_cache_blocks(True, rounds):
+        if reverse_4k and case == 'long_4k':
+            order = order[::-1]
         yield case, r, tuple('les-updated' if label == 'les-fixed' else label for label in order)
     # Smoke-test the official cache in the same binary. Keep these runs out of the timing pairs.
     for case in ('t8', 'long_4k'):
@@ -222,7 +224,7 @@ def run(args):
     elif args.cache_test:
         todo = list(cache_blocks(args.buffered))
     elif args.les_update:
-        todo = list(update_blocks(6 if args.refactor else 3))
+        todo = list(update_blocks(6 if args.refactor else 3, reverse_4k=args.reverse_4k))
     elif args.les_cache_test or args.les_fix:
         todo = list(les_cache_blocks(bool(args.les_fix)))
     check(0 <= args.start < len(todo), 'start offset')
@@ -269,6 +271,7 @@ def main():
     group.add_argument('--les-update', type=Path, help='compare LES before and after merging master and check the official cache')
     p.add_argument('--refactor-base', metavar='COMMIT', help='use a verified descendant of the merged tree as the baseline')
     p.add_argument('--refactor', metavar='COMMIT', help='pair a refactor of the merged LES tree with its baseline (six balanced trials)')
+    p.add_argument('--reverse-4k', action='store_true', help='reverse each 4K refactor pair, keeping the short lead-in unchanged')
     p.add_argument('--buffered', type=Path, help='also compare diagnostic builds with F_NOCACHE=0')
     p.add_argument('--start', type=int, default=0)
     args = p.parse_args()
@@ -278,6 +281,7 @@ def main():
         check(args.start == 0, 'run the complete P0 control including warmup')
         args.pair = {'les-a': P0, 'les-b': P0}
     check(not args.refactor_base or args.refactor, '--refactor-base requires --refactor')
+    check(not args.reverse_4k or (args.refactor and args.start == 0), '--reverse-4k requires a full --refactor run')
     if args.refactor:
         base = args.refactor_base or MERGED
         check(args.les_update and re.fullmatch('[0-9a-f]{40}', args.refactor) and
@@ -382,7 +386,7 @@ def main():
              updated_build=str(args.les_update or ''),
              fixed_build=str(args.les_fix or ''), files=args.files,
              cases={k: CASES[k] for k in paired_cases} if cache_test else CASES,
-             p0_control=args.p0_control,
+             p0_control=args.p0_control, reverse_4k=args.reverse_4k,
              cache_test=args.cache_test, les_cache_test=args.les_cache_test, buffered=str(args.buffered or ''),
              budget=ENTRY, support=OLD, os=read('sw_vers','-productVersion'), coverage=str(args.coverage or ''),
              cache_probe=sha(args.helper), openmp=args.openmp, time=now()))
