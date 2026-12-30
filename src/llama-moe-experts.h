@@ -1,13 +1,17 @@
 #pragma once
 
-#include "ggml.h"
+#include "llama-arch.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+struct llama_hparams;
+struct llama_model_loader;
 
 // One routed tensor family of one layer (e.g. `blk.7.ffn_gate_exps.weight`).
 struct llama_moe_experts_entry {
@@ -31,11 +35,20 @@ struct llama_moe_experts_entry {
 
 // Routed expert weights of a MoE model packed into one carrier per layer.
 //
-// The layout always comes from the model file's own `les.moe.layout` metadata; there is
-// no second source to reconcile. The absolute offsets are unknown until the loader has
-// resolved where the carrier tensors sit, so `bind_region()` has to be called for each.
 class llama_moe_experts {
 public:
+    // Standard GGUF files have no layout. With a bank, bind the file regions without loading them.
+    static std::unique_ptr<llama_moe_experts> load(
+            llama_model_loader & ml, const llama_hparams & hparams, llm_arch arch, int32_t bank_size);
+
+    size_t region_begin() const { return begin; }
+
+    // Streamed weights have logical descriptors only. In-place weights are views of a carrier.
+    ggml_tensor * create_logical(llama_model_loader & ml, ggml_context * ctx, const std::string & name,
+            const std::initializer_list<int64_t> & ne, bool optional) const;
+    static ggml_tensor * create_packed_view(ggml_context * ctx, ggml_tensor * carrier,
+            const llama_moe_experts_entry & entry, const std::initializer_list<int64_t> & ne);
+
     static std::unique_ptr<llama_moe_experts> from_layout(
             const std::string & layout_json, const std::string & path_model);
 
@@ -50,12 +63,7 @@ public:
 
     const llama_moe_experts_entry * find(const char * tensor_name) const;
 
-    int32_t expert_count() const;
-    int32_t expert_used_count() const;
-    int32_t layer_count() const;
-
-    // Bytes of one expert slot, summed over all routed layers.
-    size_t bytes_per_slot_all_layers() const;
+    int32_t layer_count() const { return n_layer; }
 
 private:
     llama_moe_experts() = default;
@@ -63,6 +71,7 @@ private:
     int32_t n_expert = 0;
     int32_t n_expert_used = 0;
     int32_t n_layer = 0;
+    size_t begin = (size_t) -1; // first carrier file offset, for load-time prefetch
     size_t bytes_per_slot = 0;
     std::unordered_map<std::string, llama_moe_experts_entry> entries;
 };

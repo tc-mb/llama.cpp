@@ -1522,14 +1522,8 @@ struct llama_model::impl {
 
     std::vector<float> tensor_split_owned;
 
-    // LES expert layout with the experts streamed through the slot runtime (--moe-slot-bank)
     std::unique_ptr<llama_moe_experts> moe_experts;
     ggml_context_ptr moe_meta; // shapes only, each context owns its writable expert banks
-    // LES packed expert layout, when the model file declares `les.moe.layout` and the
-    // experts are mapped in place (no slot bank)
-    std::unique_ptr<llama_moe_experts> moe_packed;
-    // offset of the first packed carrier in its file, (size_t) -1 if none
-    size_t moe_packed_begin = (size_t) -1;
 };
 
 bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
@@ -1613,30 +1607,6 @@ llama_model::~llama_model() {
 void llama_model_base::load_stats(llama_model_loader & ml) {
     pimpl->n_elements = ml.n_elements;
     pimpl->n_bytes = ml.n_bytes;
-}
-
-// Capability gate for an LES file: refuse one that asks for something this build cannot do.
-// Interpreting a newer field with older semantics gives a wrong result, silently.
-static void les_check_requires(const gguf_context * gctx) {
-    const int key_requires = gguf_find_key(gctx, "les.moe.requires");
-    if (key_requires < 0) {
-        return;
-    }
-    static const std::unordered_set<std::string> known = {
-        "moe.expert_major_packed_v1",
-    };
-    std::string missing;
-    for (uint32_t i = 0; i < gguf_get_arr_n(gctx, key_requires); ++i) {
-        const std::string capability = gguf_get_arr_str(gctx, key_requires, i);
-        if (!known.count(capability)) {
-            missing += (missing.empty() ? "" : ", ") + capability;
-        }
-    }
-    if (!missing.empty()) {
-        throw std::runtime_error(format(
-            "model requires expert-layout capabilities this build does not implement: %s",
-            missing.c_str()));
-    }
 }
 
 void llama_model_base::load_hparams(llama_model_loader & ml) {
@@ -1872,98 +1842,8 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // per-arch hparams
     load_arch_hparams(ml);
 
-    // LES expert layout with a slot bank (--moe-slot-bank): the routed experts are read from the
-    // expert region of the file into host-addressable slot tensors by the slot runtime.
-    //
-    // The layout comes from the model file's own `les.moe.layout` metadata. Taking the carrier
-    // tensors out of weights_map here means the loader will neither load nor map their bytes.
-    if (params.moe_slot_bank > 0 && !pimpl->moe_experts) {
-        const gguf_context * gctx = ml.metadata;
-        const int key_layout = gguf_find_key(gctx, "les.moe.layout");
-        if (key_layout < 0) {
-            throw std::runtime_error(
-                "moe_slot_bank is non-zero but the model file declares no 'les.moe.layout'");
-        }
-        les_check_requires(gctx);
-
-        pimpl->moe_experts = llama_moe_experts::from_layout(
-                gguf_get_val_str(gctx, key_layout),
-                ml.files.empty() ? std::string() : ml.files[0]->path());
-
-        for (const auto & name : pimpl->moe_experts->region_names()) {
-            const auto * region = ml.get_weight(name.c_str());
-            if (!region) {
-                throw std::runtime_error(format(
-                    "the expert layout references tensor '%s' but the model has no such tensor",
-                    name.c_str()));
-            }
-            pimpl->moe_experts->bind_region(name, region->offs, ml.files.at(region->idx)->path());
-            pimpl->moe_packed_begin = std::min(pimpl->moe_packed_begin, region->offs);
-            ml.consume_weight(name);
-        }
-
-        if (pimpl->moe_experts->expert_count() != (int32_t) hparams.n_expert ||
-            pimpl->moe_experts->expert_used_count() != (int32_t) hparams.n_expert_used()) {
-            throw std::runtime_error("LES expert layout counts do not match model metadata");
-        }
-        if (arch != LLM_ARCH_MINICPM5_MOE && arch != LLM_ARCH_QWEN35MOE) {
-            // the per-arch routed tensor creation is wired up block by block
-            throw std::runtime_error("moe_slot_bank is currently implemented only for minicpm5_moe and qwen35moe");
-        }
-
-        if (params.moe_slot_bank < (int32_t) hparams.n_expert_used()) {
-            throw std::runtime_error("moe_slot_bank must be at least expert_used_count");
-        }
-        // the shared slot bank holds one layer's experts at a time; cap it at the
-        // 32-slots-per-layer RAM baseline
-        const int32_t n_moe_layers = pimpl->moe_experts->layer_count();
-        constexpr int32_t kMoeSlotBankRamBaseline = 32;
-        if (n_moe_layers > 0 && params.moe_slot_bank > kMoeSlotBankRamBaseline * n_moe_layers) {
-            throw std::runtime_error("MoE shared slot bank exceeds the bank=32-per-layer RAM budget");
-        }
-        const size_t bytes_all = pimpl->moe_experts->bytes_per_slot_all_layers();
-        const size_t bytes_one = n_moe_layers > 0 ? bytes_all / (size_t) n_moe_layers : 0;
-        LLAMA_LOG_INFO(
-                "%s: MoE experts slot bank: %d slots, %d layers, %.2f MiB resident (bank=32 x layers was %.2f MiB)\n",
-                __func__, params.moe_slot_bank, n_moe_layers,
-                (bytes_one * (size_t) params.moe_slot_bank) / 1024.0 / 1024.0,
-                (bytes_all * (size_t) kMoeSlotBankRamBaseline) / 1024.0 / 1024.0);
-
-    }
-
-    // LES packed expert layout, mapped in place (no slot bank): every expert family is a
-    // strided view into its layer's carrier tensor. The carriers stay in weights_map, so
-    // the load places them normally; only the load-time prefetch is bounded at the expert
-    // region (see load_tensors).
-    if (params.moe_slot_bank <= 0) {
-        const gguf_context * gctx = ml.metadata;
-        const int key_layout = gguf_find_key(gctx, "les.moe.layout");
-        if (key_layout >= 0) {
-            if (arch != LLM_ARCH_MINICPM5_MOE && arch != LLM_ARCH_QWEN4EXP) {
-                throw std::runtime_error(
-                    "an LES expert layout without a slot bank is currently supported only for minicpm5_moe and qwen4exp");
-            }
-            les_check_requires(gctx);
-            pimpl->moe_packed = llama_moe_experts::from_layout(
-                    gguf_get_val_str(gctx, key_layout),
-                    ml.files.empty() ? std::string() : ml.files[0]->path());
-            if (pimpl->moe_packed->expert_count() != (int32_t) hparams.n_expert ||
-                pimpl->moe_packed->expert_used_count() != (int32_t) hparams.n_expert_used()) {
-                throw std::runtime_error("LES expert layout counts do not match model metadata");
-            }
-            LLAMA_LOG_INFO("%s: LES experts mapped in place: %d layers, %d experts, paged on demand\n",
-                    __func__, pimpl->moe_packed->layer_count(), pimpl->moe_packed->expert_count());
-
-            // The carriers stay in weights_map, so nothing bounds the load-time prefetch by
-            // itself. Bound it at the first carrier: the resident prefix is read eagerly, the
-            // expert bytes page in on demand.
-            for (const auto & name : pimpl->moe_packed->region_names()) {
-                const auto it = ml.weights_map.find(name);
-                if (it != ml.weights_map.end()) {
-                    pimpl->moe_packed_begin = std::min(pimpl->moe_packed_begin, it->second.offs);
-                }
-            }
-        }
+    if (!moe_slot_bank_enabled()) {
+        pimpl->moe_experts = llama_moe_experts::load(ml, hparams, arch, params.moe_slot_bank);
     }
 
     pimpl->n_bytes = ml.n_bytes;
@@ -2202,7 +2082,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_dev_memory(cpu_dev, &free, &total);
         prefetch = !has_host_exps && (total == 0 || ml.n_bytes - ml.lazy.n_bytes() <= total);
     }
-    ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr, pimpl->moe_packed_begin);
+    ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr,
+            pimpl->moe_experts ? pimpl->moe_experts->region_begin() : (size_t) -1);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -2700,37 +2581,17 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
     if (pimpl->moe_meta && !(flags & TENSOR_SKIP) && tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
             (tn.tensor == LLM_TENSOR_FFN_GATE_UP_EXPS || tn.tensor == LLM_TENSOR_FFN_GATE_EXPS ||
              tn.tensor == LLM_TENSOR_FFN_UP_EXPS || tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS)) {
-        const std::string name = tn.str();
-        const auto * entry = moe_experts_entry(name.c_str());
-        const auto * weight = ml.check_tensor_dims(name, ne, false, false);
-        if (!entry) {
-            if (!weight && (flags & TENSOR_NOT_REQUIRED)) {
-                return nullptr;
-            }
-            throw std::runtime_error(format("missing expert layout for '%s'", name.c_str()));
-        }
-
-        ggml_tensor * t = ggml_new_tensor(pimpl->moe_meta.get(), entry->type, (int) ne.size(), ne.begin());
-        if (t->ne[2] != entry->expert_count || t->nb[2] != entry->bytes_per_expert ||
-                (weight && !llama_moe_cache::same_layout(t, weight))) {
-            throw std::runtime_error(format("expert layout mismatch for '%s'", name.c_str()));
-        }
-        if (weight) {
-            // The packed region supplies the bytes even if a separate weight is present.
-            ml.consume_weight(name);
-        }
-        return ggml_set_name(t, name.c_str());
+        return pimpl->moe_experts->create_logical(ml, pimpl->moe_meta.get(), tn.str(), ne, flags & TENSOR_NOT_REQUIRED);
     }
 
     // LES packed expert layout: a routed expert family is a view into the layer's carrier
     // tensor instead of a tensor of its own in the file
     auto create_weight = [&](const LLM_TN_IMPL & tn_, const std::initializer_list<int64_t> & ne_, int flags_) -> ggml_tensor * {
-        if (const auto * entry = pimpl->moe_packed ? pimpl->moe_packed->find(tn_.str().c_str()) : nullptr) {
-            auto [ctx, carrier] = ml.create_packed_carrier(hparams, buft_list_layer, entry->packed_tensor_name, entry->type, ne_);
-            if (ggml_nbytes(carrier) != entry->expert_stride * (size_t) entry->expert_count) {
-                throw std::runtime_error(format("expert carrier '%s' size does not match its layout", entry->packed_tensor_name.c_str()));
+        if (pimpl->moe_experts && params.moe_slot_bank <= 0) {
+            if (const auto * entry = pimpl->moe_experts->find(tn_.str().c_str())) {
+                auto [ctx, carrier] = ml.create_packed_carrier(hparams, buft_list_layer, entry->packed_tensor_name, entry->type, ne_);
+                return llama_moe_experts::create_packed_view(ctx, carrier, *entry, ne_);
             }
-            return ml.packed_expert_view(ctx, carrier, entry->tensor_name, entry->type, ne_, entry->offset_in_expert, entry->expert_stride);
         }
         return ml.create_tensor(
             hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
@@ -4016,19 +3877,19 @@ void llama_model_set_attn_rot(struct llama_model * model, bool value) {
 //
 
 bool llama_model::moe_slot_bank_enabled() const {
-    return pimpl->moe_experts != nullptr;
+    return params.moe_slot_bank > 0 && pimpl->moe_experts != nullptr;
 }
 
 int32_t llama_model::moe_slot_bank_size() const {
-    return pimpl->moe_experts ? params.moe_slot_bank : 0;
+    return moe_slot_bank_enabled() ? params.moe_slot_bank : 0;
 }
 
 int32_t llama_model::moe_experts_layer_count() const {
-    return pimpl->moe_experts ? pimpl->moe_experts->layer_count() : 0;
+    return moe_slot_bank_enabled() ? pimpl->moe_experts->layer_count() : 0;
 }
 
 const llama_moe_experts_entry * llama_model::moe_experts_entry(const char * tensor_name) const {
-    if (!pimpl->moe_experts || !tensor_name) {
+    if (!moe_slot_bank_enabled() || !tensor_name) {
         return nullptr;
     }
     return pimpl->moe_experts->find(tensor_name);

@@ -134,6 +134,7 @@ struct llama_model_loader {
     llama_mmaps mappings;
 
     std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
+    std::set<const ggml_tensor *> packed_carriers; // only these tensors can back packed expert views
 
     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
     const llama_model_tensor_buft_override * tensor_buft_overrides;
@@ -268,15 +269,6 @@ struct llama_model_loader {
     std::pair<ggml_context *, ggml_tensor *> create_packed_carrier(
         const llama_hparams & hparams, const buft_list_t * buft_list_layer, const std::string & name,
         enum ggml_type expert_type, const std::initializer_list<int64_t> & expert_ne);
-
-    // A typed 3-D view of one expert family inside a packed carrier: `ne` = {cols, rows,
-    // n_expert}, rows contiguous, experts `expert_stride` bytes apart starting at
-    // `offset_in_expert`. Created in the carrier's context; it gets its data pointer from
-    // the carrier when the carrier is allocated.
-    struct ggml_tensor * packed_expert_view(
-        ggml_context * ctx, ggml_tensor * carrier, const std::string & name, enum ggml_type type,
-        const std::initializer_list<int64_t> & ne,
-        size_t offset_in_expert, size_t expert_stride);
 
     // prefetch_limit: only prefetch the file prefix up to this offset; the rest is
     // marked lazy so that it is not populated at load time. (size_t) -1 = whole file.

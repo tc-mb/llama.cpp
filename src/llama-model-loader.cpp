@@ -1656,36 +1656,16 @@ std::pair<ggml_context *, ggml_tensor *> llama_model_loader::create_packed_carri
 
     ggml_context * ctx = ctx_for_buft(hparams, buft);
     if (ggml_tensor * existing = ggml_get_tensor(ctx, name.c_str())) {
+        if (!packed_carriers.count(existing)) {
+            throw std::runtime_error(format("'%s' is not an expert carrier", name.c_str()));
+        }
         return { ctx, existing };
     }
     ggml_tensor * carrier = ggml_dup_tensor(ctx, meta);
     ggml_set_name(carrier, name.c_str());
+    packed_carriers.insert(carrier);
     n_created++;
     return { ctx, carrier };
-}
-
-ggml_tensor * llama_model_loader::packed_expert_view(
-        ggml_context * ctx, ggml_tensor * carrier, const std::string & name, ggml_type type,
-        const std::initializer_list<int64_t> & ne, size_t offset_in_expert, size_t expert_stride) {
-    if (ne.size() != 3) {
-        throw std::runtime_error(format("expert view '%s' must be 3-D", name.c_str()));
-    }
-    const int64_t ne0 = ne.begin()[0], ne1 = ne.begin()[1], ne2 = ne.begin()[2];
-    const size_t row = ggml_row_size(type, ne0);
-    if (ne2 != carrier->ne[3] || expert_stride != (size_t) carrier->ne[0] ||
-            offset_in_expert + row * (size_t) ne1 > expert_stride) {
-        throw std::runtime_error(format("expert view '%s' does not fit carrier '%s'", name.c_str(), ggml_get_name(carrier)));
-    }
-
-    ggml_tensor * view = ggml_new_tensor_3d(ctx, type, ne0, ne1, ne2);
-    ggml_set_name(view, name.c_str());
-    view->nb[1]     = row;
-    view->nb[2]     = expert_stride;
-    view->nb[3]     = expert_stride * (size_t) ne2;
-    view->view_src  = carrier;
-    view->view_offs = offset_in_expert;
-    view->data      = nullptr;
-    return view;
 }
 
 void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps, size_t prefetch_limit) {
