@@ -1,10 +1,14 @@
 """M5 single-budget comparison. Reuse the frozen driver for pressure, I/O and timing only."""
 import argparse
+import concurrent.futures
+import contextlib
 import fcntl
 import json
+import plistlib
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -150,6 +154,37 @@ def validate_cache(log, arm, mmap=False, les_cached=False):
     return result
 
 
+def sample_drive(log, stop):
+    samples = []
+    while True:
+        t0 = time.monotonic_ns()
+        size = log.stat().st_size if log.exists() else 0
+        data = subprocess.check_output(['/usr/sbin/ioreg', '-a', '-r', '-c', 'IOBlockStorageDriver', '-d', '2'],
+                                       env=bench.CLEAN, timeout=5)
+        t1 = time.monotonic_ns()
+        drive, = [r['Statistics'] for r in plistlib.loads(data)
+                  if any('APPLE SSD' in c.get('IORegistryEntryName', '') for c in r.get('IORegistryEntryChildren', []))]
+        samples.append(dict(t0=t0, t1=t1, time=now(), log_bytes=size,
+                            read=drive['Bytes (Read)'], ops=drive['Operations (Read)'], ticks=drive['Total Time (Read)'],
+                            write=drive['Bytes (Write)'], errors=drive['Errors (Read)'], retries=drive['Retries (Read)']))
+        if stop.wait(0.25):
+            return samples
+
+
+@contextlib.contextmanager
+def trace_drive(folder, label):
+    stop = threading.Event()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        task = pool.submit(sample_drive, folder/(label+'.log'), stop)
+        try:
+            yield
+        finally:
+            stop.set()
+        samples = task.result()
+        dump(folder/(label+'.drive.json'), samples)
+        check(len(samples) >= 3 and samples[-1]['ticks'] > samples[0]['ticks'], 'missing SSD samples')
+
+
 def launch(args, folder, case, r, label, initial):
     arm, _, mode = label.partition('-')
     mmap = mode == 'mmap'
@@ -176,6 +211,8 @@ def launch(args, folder, case, r, label, initial):
                 'LLAMA_MOE_RETAIN_REUSE=1', 'LLAMA_MOE_LAYER_WINDOWS='+env]
     else:
         cmd += ['LLAMA_MOE_CACHE_DIRECT_IO=0' if mmap else 'LLAMA_MOE_CACHE_DIRECT_IO=1']
+    if args.trace_4k:
+        cmd.append('LLAMA_MOE_LOG_EVERY_STEP=1')
     cmd += [str(exe), '-m', str(model), '-f', str(prompt), '-no-cnv', '-n', '128', '--ignore-eos',
             '--temp', '0', '-s', '42', '--fit', 'off', '-c', '8192' if case=='long_4k' else '4096',
             '-b', '512', '-ub', '512', '-t', '4', '-tb', '4', '-ngl', '99', '--perf', '-lv', '4', '-nr']
@@ -191,7 +228,8 @@ def launch(args, folder, case, r, label, initial):
     if args.cache_test or args.les_cache_test or args.pair:
         meta['f_nocache'] = None if mmap else int(mode not in ('buffered', 'cached'))
     meta['cache'] = bench.prepare_cache(args, folder, label, True, initial)
-    result = bench.measure(folder, label, cmd, initial, meta, limit=entry['limit'])
+    with trace_drive(folder, label) if args.trace_4k else contextlib.nullcontext():
+        result = bench.measure(folder, label, cmd, initial, meta, limit=entry['limit'])
     result['post_cache'] = bench.cache_action(args, 'inspect')
     bench.guard(bench.memory(), initial)
     check(result['sha'] == target, 'output differs from frozen reference '+case+' '+arm)
@@ -209,7 +247,8 @@ def launch(args, folder, case, r, label, initial):
         result.update(f_nocache=meta['f_nocache'], label=label)
     if args.cache_test or (args.les_update and not les):
         check(result['mc_slots'] == 2252, 'unexpected slot count')
-    result.update(case=case, arm=arm, round=r, budget=4096, limit=8192, diagnostic=bool(args.coverage or mode=='buffered' or args.p0_control))
+    result.update(case=case, arm=arm, round=r, budget=4096, limit=8192,
+                  diagnostic=bool(args.coverage or mode=='buffered' or args.p0_control or args.trace_4k))
     dump(folder/(label+'.json'), result)
     print(now(), folder.name, label, 'pp=%.2f tg=%.2f peak=%.1f rss=%.1f allocated=%.2f' %
           tuple(result[k] for k in ('pp','tg','peak','rss','mib')), flush=True)
@@ -218,7 +257,12 @@ def launch(args, folder, case, r, label, initial):
 
 def run(args):
     todo = [('t8', 0, ('combined',))] if args.coverage else list(blocks())
-    if args.p0_control:
+    if args.trace_4k:
+        # Warm up once. The six formal pairs use a frozen balanced shuffle.
+        pair = ('les', 'les-updated')
+        todo = [('long_4k', r, pair[::-1] if reverse else pair)
+                for r, reverse in enumerate((1, 0, 0, 1, 1, 0, 1))]
+    elif args.p0_control:
         # Match the long_4k order in update_blocks, including the warmup.
         todo = [('long_4k', r, ('les-a', 'les-b') if r % 2 else ('les-b', 'les-a')) for r in range(7)]
     elif args.cache_test:
@@ -272,6 +316,7 @@ def main():
     p.add_argument('--refactor-base', metavar='COMMIT', help='use a verified descendant of the merged tree as the baseline')
     p.add_argument('--refactor', metavar='COMMIT', help='pair a refactor of the merged LES tree with its baseline (six balanced trials)')
     p.add_argument('--reverse-4k', action='store_true', help='reverse each 4K refactor pair, keeping the short lead-in unchanged')
+    p.add_argument('--trace-4k', action='store_true', help='diagnose 4K pairs with per-step logs and SSD driver counters')
     p.add_argument('--buffered', type=Path, help='also compare diagnostic builds with F_NOCACHE=0')
     p.add_argument('--start', type=int, default=0)
     args = p.parse_args()
@@ -282,11 +327,15 @@ def main():
         args.pair = {'les-a': P0, 'les-b': P0}
     check(not args.refactor_base or args.refactor, '--refactor-base requires --refactor')
     check(not args.reverse_4k or (args.refactor and args.start == 0), '--reverse-4k requires a full --refactor run')
+    check(not args.trace_4k or (args.refactor and not args.reverse_4k and args.start == 0),
+          '--trace-4k requires a separate --refactor run with warmup')
     if args.refactor:
         base = args.refactor_base or MERGED
         check(args.les_update and re.fullmatch('[0-9a-f]{40}', args.refactor) and
               re.fullmatch('[0-9a-f]{40}', base) and args.refactor != base, 'expected --les-update and distinct full commit IDs')
         args.pair = {'les': base, 'les-updated': args.refactor, 'official-updated': args.refactor}
+        if args.trace_4k:
+            del args.pair['official-updated']
     cache_test = args.cache_test or args.les_cache_test or bool(args.pair)
     check(not cache_test or (args.openmp and not args.coverage), 'cache test requires OpenMP and no coverage')
     args.inputs = ROOT/'les-inputs-20261228'
@@ -380,13 +429,13 @@ def main():
             check(('-fcoverage-mapping' in commands) == (root == args.coverage), 'profile mix-up')
         subprocess.run(['/usr/bin/cc','-O2','-Wall','-Wextra','-Werror',str(SUPPORT/'cache-pages.c'),
                         '-o',str(args.helper)], env=bench.CLEAN, check=True)
-        paired_cases = ('long_4k',) if args.p0_control else ('t8', 'long_4k')
+        paired_cases = ('long_4k',) if args.p0_control or args.trace_4k else ('t8', 'long_4k')
         dump(args.output/'metadata.json', dict(start=args.start, build=str(args.build), manifest=MANIFEST,
              harness=read('git','rev-parse','HEAD'), revisions=args.pair or {a: REVISIONS[a] for a in arms},
              updated_build=str(args.les_update or ''),
              fixed_build=str(args.les_fix or ''), files=args.files,
              cases={k: CASES[k] for k in paired_cases} if cache_test else CASES,
-             p0_control=args.p0_control, reverse_4k=args.reverse_4k,
+             p0_control=args.p0_control, reverse_4k=args.reverse_4k, trace_4k=args.trace_4k,
              cache_test=args.cache_test, les_cache_test=args.les_cache_test, buffered=str(args.buffered or ''),
              budget=ENTRY, support=OLD, os=read('sw_vers','-productVersion'), coverage=str(args.coverage or ''),
              cache_probe=sha(args.helper), openmp=args.openmp, time=now()))
