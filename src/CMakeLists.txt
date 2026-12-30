@@ -30,9 +30,7 @@ set(LLAMA_CORE_SOURCES
     llama-memory.cpp
     llama-moe-cache.cpp
     llama-moe-experts.cpp
-    llama-moe-experts.h
     llama-moe-slot.cpp
-    llama-moe-slot.h
     llama-memory-hybrid.cpp
     llama-memory-hybrid-iswa.cpp
     llama-memory-hybrid-idx.cpp

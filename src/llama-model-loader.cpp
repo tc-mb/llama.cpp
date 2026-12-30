@@ -1615,9 +1615,7 @@ std::pair<ggml_context *, ggml_tensor *> llama_model_loader::create_packed_carri
         throw std::runtime_error(format("no buffer types for expert carrier '%s'", name.c_str()));
     }
 
-    // Place it where a standard expert tensor would go: ask the same MUL_MAT_ID question
-    // with a proxy of the expert family's type and shape (the i8 carrier itself is not a
-    // valid mul_mat_id operand).
+    // The i8 carrier is not a valid MUL_MAT_ID operand, so placement uses a proxy of the expert type and shape.
     ggml_tensor proxy;
     memset(&proxy, 0, sizeof(proxy));
     proxy.type = expert_type;

@@ -39,8 +39,7 @@ GATE_UP_FAMILY = "ffn_gate_up_exps"
 SPLIT_FAMILIES = ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps")
 ALL_FAMILIES = SPLIT_FAMILIES + (GATE_UP_FAMILY,)
 
-# Alignment of one family inside one expert. A K-quant block is 32 elements, so the
-# byte size is a multiple of 32; the runtime's single-preadv read relies on this.
+# LES format: each tensor family inside one expert is aligned to 32 bytes.
 TENSOR_ALIGN = 32
 # Alignment of the tensor data, written into general.alignment.
 #
@@ -121,12 +120,15 @@ def scan(source: GGUFReader) -> tuple[dict[int, list], list, str, int, int]:
 
     for layer, families in experts.items():
         names = [f for f, _ in families]
-        if GATE_UP_FAMILY in names and len(names) > 1:
+        if len(names) != len(set(names)):
+            raise PackError(f"layer {layer} has duplicate expert tensors: {sorted(names)}")
+        name_set = set(names)
+        fused = name_set == {GATE_UP_FAMILY, "ffn_down_exps"}
+        split = name_set == {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"}
+        if not fused and not split:
             raise PackError(
-                f"layer {layer} has {GATE_UP_FAMILY} alongside separate gate/up tensors")
-        if GATE_UP_FAMILY not in names and not {"ffn_gate_exps", "ffn_up_exps"} <= set(names):
-            raise PackError(
-                f"layer {layer} has {sorted(names)}; expected {GATE_UP_FAMILY} or both gate and up")
+                f"layer {layer} has {sorted(names)}; expected "
+                f"{GATE_UP_FAMILY}+ffn_down_exps or gate+up+down")
 
     for layer, families in experts.items():
         for family, tensor in families:
@@ -144,7 +146,7 @@ def scan(source: GGUFReader) -> tuple[dict[int, list], list, str, int, int]:
 def layer_layout(families: list) -> list[tuple[str, "object", int, int]]:
     """Order the families of a layer and give each one's offset inside an expert.
 
-    The order is fixed as gate | up | down (or just gate_up) so that the output does not
+    The order is fixed as gate | up | down (or down | gate_up) so that the output does not
     depend on the order of the tensors in the source file.
     """
     order = {name: index for index, name in enumerate(ALL_FAMILIES)}
@@ -180,14 +182,21 @@ def build_layout(experts: dict[int, list], n_expert: int, n_expert_used: int) ->
     for layer in sorted(experts):
         families = layer_layout(experts[layer])
         stride = sum(per_expert for _, _, _, per_expert in families)
-        widest = next((t for f, t, _, _ in families if f in ("ffn_gate_exps", GATE_UP_FAMILY)),
-                      families[0][1])
-        shape = [int(v) for v in widest.shape]
+        by_family = {family: tensor for family, tensor, _, _ in families}
+        if GATE_UP_FAMILY in by_family:
+            gate_up = [int(v) for v in by_family[GATE_UP_FAMILY].shape]
+            if len(gate_up) < 2 or gate_up[1] % 2:
+                raise PackError(
+                    f"layer {layer}: {GATE_UP_FAMILY} shape {gate_up} is not a fused gate/up width")
+            n_ff_exp = gate_up[1] // 2
+        else:
+            gate = [int(v) for v in by_family["ffn_gate_exps"].shape]
+            n_ff_exp = gate[1] if len(gate) > 1 else 0
         layers.append({
             "layer": layer,
             "n_expert": n_expert,
             "n_expert_used": n_expert_used,
-            "n_ff_exp": shape[1] if len(shape) > 1 else 0,
+            "n_ff_exp": n_ff_exp,
             "groups": [{
                 "expert_begin": 0,
                 "expert_count": n_expert,
@@ -198,7 +207,7 @@ def build_layout(experts: dict[int, list], n_expert: int, n_expert_used: int) ->
                     "offset_in_expert": offset,
                     "bytes_per_expert": per_expert,
                     "type": tensor.tensor_type.name,
-                    "ne": shape[:2],
+                    "ne": [int(v) for v in tensor.shape[:2]],
                 } for family, tensor, offset, per_expert in families],
             }],
         })
@@ -404,10 +413,46 @@ def verify(args: argparse.Namespace) -> int:
             continue
         checked += 1
 
+    layout_layers = {int(entry["layer"]): entry for entry in layout["layers"]}
+    if set(layout_layers) != set(experts):
+        print(f"layer set differs: layout {sorted(layout_layers)} != source {sorted(experts)}")
+        bad += 1
+
     for layer_entry in layout["layers"]:
-        layer = layer_entry["layer"]
+        layer = int(layer_entry["layer"])
+        if layer not in experts:
+            print(f"layout layer {layer} is not in the source")
+            bad += 1
+            continue
         group = layer_entry["groups"][0]
-        want = interleave(layer_layout(experts[layer]), n_expert)
+        families = layer_layout(experts[layer])
+        want_names = [family for family, _, _, _ in families]
+        have_names = [tensor["tensor_family"] for tensor in group["tensors"]]
+        if have_names != want_names:
+            print(f"layer {layer}: projection names {have_names} != {want_names}")
+            bad += 1
+        by_family = {tensor["tensor_family"]: tensor for tensor in group["tensors"]}
+        for family, tensor, offset, per_expert in families:
+            entry = by_family.get(family)
+            if entry is None:
+                continue
+            want_ne = [int(v) for v in tensor.shape[:2]]
+            have_ne = [int(v) for v in entry.get("ne", [])]
+            if have_ne != want_ne:
+                print(f"layer {layer} {family}: ne {have_ne} != source {want_ne}")
+                bad += 1
+            if entry.get("type") != tensor.tensor_type.name:
+                print(f"layer {layer} {family}: type {entry.get('type')} != {tensor.tensor_type.name}")
+                bad += 1
+            if int(entry["offset_in_expert"]) != offset or int(entry["bytes_per_expert"]) != per_expert:
+                print(f"layer {layer} {family}: offset/bytes "
+                      f"{entry['offset_in_expert']}/{entry['bytes_per_expert']} != {offset}/{per_expert}")
+                bad += 1
+        want_stride = sum(per_expert for _, _, _, per_expert in families)
+        if int(group["expert_stride"]) != want_stride:
+            print(f"layer {layer}: expert_stride {group['expert_stride']} != {want_stride}")
+            bad += 1
+        want = interleave(families, n_expert)
         info = by_name[group["tensor_name"]]
         have = np.asarray(info.data).view(np.uint8).reshape(want.shape)
         if not np.array_equal(want, have):

@@ -3,7 +3,6 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
-#include "llama-moe-slot.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
@@ -427,6 +426,17 @@ bool llm_graph_input_moe_ids::can_reuse(const llm_graph_params & params) {
     res &= ids->ne[1] == params.ubatch.n_tokens;
 
     return res;
+}
+
+void llm_graph_input_moe_phase::set_input(const llama_ubatch * ubatch) {
+    GGML_ASSERT(ggml_backend_buffer_is_host(n_tokens->buffer));
+
+    n_tokens_ub = ubatch->n_tokens;
+    *(int32_t *) n_tokens->data = (int32_t) n_tokens_ub;
+}
+
+bool llm_graph_input_moe_phase::can_reuse(const llm_graph_params & params) {
+    return params.ubatch.n_tokens == n_tokens_ub;
 }
 
 bool llm_graph_buffer_cpu_only(ggml_backend_buffer_t buf) {
@@ -1831,6 +1841,15 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
         // the MoE cache banks in the compute buffer must be the first tensors of the graph
         if (moe_cache) {
             moe_cache->build_borrow(*this, params.gtype != LLM_GRAPH_TYPE_ENCODER);
+        }
+
+        if (moe_slots) {
+            auto inp = std::make_unique<llm_graph_input_moe_phase>();
+            inp->n_tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
+            ggml_set_input(inp->n_tokens);
+            ggml_set_name(inp->n_tokens, "moe_phase");
+            moe_phase = inp->n_tokens;
+            res->add_input(std::move(inp));
         }
     }
 

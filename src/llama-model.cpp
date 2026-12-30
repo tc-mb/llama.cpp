@@ -32,6 +32,7 @@
 #include <cstring>
 #include <cmath>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <numeric>
 #include <regex>
@@ -1586,6 +1587,17 @@ void llama_prec_policy::load(llama_model_loader & ml, const llama_model & model)
             prec_src1.emplace(w, GGML_PREC_Q8);
         }
     }
+    // Slot-backed experts have logical weights outside tensors_by_name.
+    if (model.moe_slot_bank_enabled()) {
+        for (const auto & layer : model.layers) {
+            for (auto proj : llama_layer::moe_projections) {
+                const ggml_tensor * w = layer.*proj;
+                if (w && want.count(ggml_get_name(w))) {
+                    prec_src1.emplace(w, GGML_PREC_Q8);
+                }
+            }
+        }
+    }
 }
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
@@ -1842,9 +1854,7 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // per-arch hparams
     load_arch_hparams(ml);
 
-    if (!moe_slot_bank_enabled()) {
-        pimpl->moe_experts = llama_moe_experts::load(ml, hparams, arch, params.moe_slot_bank);
-    }
+    pimpl->moe_experts = llama_moe_experts::load(ml, hparams, arch, params.moe_slot_bank);
 
     pimpl->n_bytes = ml.n_bytes;
 
@@ -2026,9 +2036,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         layers.resize(hparams.n_layer_all);
 
         if (moe_slot_bank_enabled()) {
-            pimpl->moe_meta = llama_moe_cache::init_ctx(4*layers.size());
+            pimpl->moe_meta = llama_moe_cache::init_ctx(std::size(llama_layer::moe_projections)*layers.size());
         }
         load_arch_tensors(ml);
+
+        if (moe_slot_bank_enabled()) {
+            for (const auto & layer : layers) {
+                for (auto proj : llama_layer::moe_projections) {
+                    const ggml_tensor * w = layer.*proj;
+                    if (w && (w_scales.get(w) || w_scales.get_input(w))) {
+                        throw std::runtime_error(format("LES slot bank does not support expert scale '%s'", w->name));
+                    }
+                }
+            }
+        }
 
         for (int i = 0; i < n_layer_all; ++i) {
             auto & layer = layers[i];
@@ -2578,12 +2599,6 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
     }
-    if (pimpl->moe_meta && !(flags & TENSOR_SKIP) && tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
-            (tn.tensor == LLM_TENSOR_FFN_GATE_UP_EXPS || tn.tensor == LLM_TENSOR_FFN_GATE_EXPS ||
-             tn.tensor == LLM_TENSOR_FFN_UP_EXPS || tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS)) {
-        return pimpl->moe_experts->create_logical(ml, pimpl->moe_meta.get(), tn.str(), ne, flags & TENSOR_NOT_REQUIRED);
-    }
-
     // LES packed expert layout: a routed expert family is a view into the layer's carrier
     // tensor instead of a tensor of its own in the file
     auto create_weight = [&](const LLM_TN_IMPL & tn_, const std::initializer_list<int64_t> & ne_, int flags_) -> ggml_tensor * {
@@ -2597,7 +2612,14 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
             hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
             tn_, ne_, flags_);
     };
-    ggml_tensor * t = create_weight(tn, ne, flags);
+    ggml_tensor * t = nullptr;
+    if (pimpl->moe_meta && !(flags & TENSOR_SKIP) && tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
+            (tn.tensor == LLM_TENSOR_FFN_GATE_UP_EXPS || tn.tensor == LLM_TENSOR_FFN_GATE_EXPS ||
+             tn.tensor == LLM_TENSOR_FFN_UP_EXPS || tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS)) {
+        t = pimpl->moe_experts->create_logical(ml, pimpl->moe_meta.get(), tn.str(), ne, flags & TENSOR_NOT_REQUIRED);
+    } else {
+        t = create_weight(tn, ne, flags);
+    }
 
     if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
         return t;
@@ -2704,6 +2726,29 @@ bool llama_model::no_alloc() const {
 
 bool llama_model::no_host() const {
     return params.no_host;
+}
+
+bool llama_model::moe_slot_bank_enabled() const {
+    return params.moe_slot_bank > 0 && pimpl->moe_experts != nullptr;
+}
+
+int32_t llama_model::moe_slot_bank_size() const {
+    return moe_slot_bank_enabled() ? params.moe_slot_bank : 0;
+}
+
+int32_t llama_model::moe_experts_layer_count() const {
+    return moe_slot_bank_enabled() ? pimpl->moe_experts->layer_count() : 0;
+}
+
+const llama_moe_experts_entry * llama_model::moe_experts_entry(const char * tensor_name) const {
+    if (!moe_slot_bank_enabled() || !tensor_name) {
+        return nullptr;
+    }
+    return pimpl->moe_experts->find(tensor_name);
+}
+
+llama_moe_slot_config llama_model::moe_slot_config() const {
+    return llama_moe_slot_config::resolve(params, moe_experts_layer_count(), hparams.n_expert, hparams.n_expert_used());
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {
@@ -3036,7 +3081,8 @@ const ggml_tensor * llama_model::get_tensor(const char * name) const {
 
 const ggml_tensor * llama_model::get_tensor_meta(const char * name, ggml_backend_buffer_type_t & buft) const {
     if (const auto * w = get_tensor(name)) {
-        buft = ggml_backend_buffer_get_type(w->buffer);
+        const ggml_tensor * src = w->view_src ? w->view_src : w;
+        buft = ggml_backend_buffer_get_type(src->buffer);
         return w;
     }
     if (pimpl->moe_meta) {
@@ -3345,7 +3391,7 @@ llama_model_params llama_model_default_params() {
         /*.kv_overrides                =*/ nullptr,
         /*.moe_slot_bank               =*/ 0,
         /*.moe_decode_window           =*/ 0,
-        /*.moe_prefill_resident       =*/ 0,
+        /*.moe_prefill_resident        =*/ 0,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,
@@ -3874,29 +3920,6 @@ void llama_model_set_attn_rot(struct llama_model * model, bool value) {
 //
 // llama_model_base
 //
-
-bool llama_model::moe_slot_bank_enabled() const {
-    return params.moe_slot_bank > 0 && pimpl->moe_experts != nullptr;
-}
-
-int32_t llama_model::moe_slot_bank_size() const {
-    return moe_slot_bank_enabled() ? params.moe_slot_bank : 0;
-}
-
-int32_t llama_model::moe_experts_layer_count() const {
-    return moe_slot_bank_enabled() ? pimpl->moe_experts->layer_count() : 0;
-}
-
-const llama_moe_experts_entry * llama_model::moe_experts_entry(const char * tensor_name) const {
-    if (!moe_slot_bank_enabled() || !tensor_name) {
-        return nullptr;
-    }
-    return pimpl->moe_experts->find(tensor_name);
-}
-
-llama_moe_slot_config llama_model::moe_slot_config() const {
-    return llama_moe_slot_config::resolve(params, moe_experts_layer_count(), hparams.n_expert, hparams.n_expert_used());
-}
 
 llama_model_base::llama_model_base(const struct llama_model_params & params) : llama_model(params), model(this), tn(model->arch),
     TENSOR_DUPLICATED     (llama_model_loader::TENSOR_DUPLICATED),

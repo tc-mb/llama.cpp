@@ -381,9 +381,7 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
-    if (model.moe_slot_bank_enabled()) {
-        cparams.n_ubatch = llama_moe_slot_config::limit_ubatch(model, cparams.n_ubatch);
-    }
+    cparams.n_ubatch = llama_moe_slot_config::limit_ubatch(model, cparams.n_ubatch);
 
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
@@ -652,7 +650,7 @@ llama_context::llama_context(
             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
             cparams.offload_kqv &&
             !model.has_tensor_overrides() &&
-            cparams.moe_cache_size == 0; // not supported by the MoE cache
+            cparams.moe_cache_size == 0 && !model.moe_slot_bank_enabled(); // not supported by the MoE cache
 
         // pipeline parallelism requires support for async compute and events in all devices
         if (pipeline_parallel) {
@@ -880,7 +878,7 @@ void llama_context::resolve_act_type(const llama_memory_context_i * mctx, uint32
         reason = "the tensor split mode is not supported";
     } else if (!cparams.offload_kqv) {
         reason = "the KV cache must be offloaded";
-    } else if (cparams.moe_cache_size > 0) {
+    } else if (cparams.moe_cache_size > 0 || model.moe_slot_bank_enabled()) {
         reason = "the MoE cache is not supported";
     } else {
         // the CPU backend accepts most ops with any type in supports_op, so the check below cannot test the layers on the CPU

@@ -2375,8 +2375,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
-    mparams.moe_slot_bank   = params.moe_slot_bank;
-    mparams.moe_decode_window = params.moe_decode_window;
+    mparams.moe_slot_bank        = params.moe_slot_bank;
+    mparams.moe_decode_window    = params.moe_decode_window;
     mparams.moe_prefill_resident = params.moe_prefill_resident;
 
     if (params.kv_overrides.empty()) {

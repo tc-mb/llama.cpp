@@ -58,8 +58,6 @@ public:
     // Storage shared by the device cache and the per-layer expert windows.
     static ggml_context_ptr init_ctx(size_t n_tensors);
     static bool same_layout(const ggml_tensor * a, const ggml_tensor * b);
-    static ggml_tensor * create_bank(ggml_context * ctx, const ggml_tensor * w, int64_t n_slots);
-    static ggml_tensor * view_bank(ggml_context * ctx, ggml_tensor * bank, int64_t first, int64_t n_slots);
 
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
@@ -76,7 +74,8 @@ public:
 
     // the experts of w in the cache of the device of layer il, nullptr if w is not cached there
     // for borrowed layers, the banks of the graph being built, nullptr if it has none
-    ggml_tensor * get_experts(const ggml_tensor * w, int32_t il, bool decode = false) const;
+    // LES: returns the prefill or decode view of a bound expert tensor; a missing binding is an error
+    ggml_tensor * get_experts(const ggml_tensor * w, int32_t il, bool decode) const;
 
     // the experts of w in the caches of all devices
     std::vector<ggml_tensor *> get_experts_all(const ggml_tensor * w) const;

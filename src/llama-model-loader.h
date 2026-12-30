@@ -263,9 +263,7 @@ struct llama_model_loader {
         n_created += (int) weights_map.erase(name);
     }
 
-    // LES packed expert layout: create the tensor that carries the expert bytes of one
-    // layer (`blk.N.moe_exps_packed.weight`). It stays in weights_map, so the load
-    // places it where a standard expert tensor of `expert_type` / `expert_ne` would go.
+    // Create the packed expert carrier for one layer. Without a slot bank it stays in weights_map and is mapped with the file.
     std::pair<ggml_context *, ggml_tensor *> create_packed_carrier(
         const llama_hparams & hparams, const buft_list_t * buft_list_layer, const std::string & name,
         enum ggml_type expert_type, const std::initializer_list<int64_t> & expert_ne);

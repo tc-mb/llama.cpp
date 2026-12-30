@@ -65,13 +65,13 @@ bool llama_moe_cache::same_layout(const ggml_tensor * a, const ggml_tensor * b) 
     return a->type == b->type && ggml_are_same_shape(a, b) && a->nb[2] == b->nb[2];
 }
 
-ggml_tensor * llama_moe_cache::create_bank(ggml_context * ctx, const ggml_tensor * w, int64_t n_slots) {
+static ggml_tensor * create_bank(ggml_context * ctx, const ggml_tensor * w, int64_t n_slots) {
     ggml_tensor * bank = ggml_new_tensor_3d(ctx, w->type, w->ne[0], w->ne[1], n_slots);
     GGML_ASSERT(bank->nb[2] == w->nb[2]);
     return bank;
 }
 
-ggml_tensor * llama_moe_cache::view_bank(ggml_context * ctx, ggml_tensor * bank, int64_t first, int64_t n_slots) {
+static ggml_tensor * view_bank(ggml_context * ctx, ggml_tensor * bank, int64_t first, int64_t n_slots) {
     GGML_ASSERT(first >= 0 && n_slots > 0 && first <= bank->ne[2] - n_slots);
     return ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], n_slots, bank->nb[1], bank->nb[2], first*bank->nb[2]);
 }
@@ -1390,7 +1390,7 @@ struct llama_moe_cache::impl {
         auto buft = ggml_backend_cpu_buffer_type();
         buf_host = llama_memory_bufs::alloc_buf(ctx_host.get(), buft, no_alloc, "MoE cache slot maps");
         if (!no_alloc) {
-            ggml_backend_buffer_clear(buf_host.get(), 0xff); // -1 for the CPU maps and the layer windows
+            ggml_backend_buffer_clear(buf_host.get(), 0xff); // -1 in the host slot maps
             buf_host_size = ggml_backend_buffer_get_size(buf_host.get());
         } else if (windows) {
             buf_host_size = ggml_backend_alloc_ctx_tensors_from_buft_size(ctx_host.get(), buft);
@@ -3578,9 +3578,9 @@ void llama_moe_cache::impl::init_windows(const llama_model & model, const std::v
         }
     }
     installer = std::make_unique<llama_moe_slot_runtime>(model, config, std::move(windows));
-    LLAMA_LOG_INFO("%s: MoE slot bank %zu groups, %.2f MiB resident; %d prefill windows%s\n",
+    LLAMA_LOG_INFO("%s: MoE slot bank %zu groups, %.2f MiB planned; %d projection views%s\n",
             __func__, groups.size(), resident / 1024.0 / 1024.0, n_views,
-            width > 0 ? format(", %d decode windows (c=%d, layer widths %s)", n_views, width,
+            width > 0 ? format(", decode windows c=%d, layer widths %s", width,
                                std::getenv("LLAMA_MOE_LAYER_WINDOWS") ? "on" : "off").c_str()
                       : " (no decode windows)");
 }
@@ -3643,7 +3643,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         // The CPU op installs the selected experts before the matmuls, even on a single backend.
         llama_moe_cache_lookup lookup;
         lookup.il = il;
-        lookup.slots = runtime->build_slot_ids_tensor(ctx0, selected_experts, il);
+        lookup.slots = runtime->build_slot_ids_tensor(ctx0, selected_experts, il, g.moe_phase);
         g.cb(lookup.slots, "ffn_moe_slots", il);
         return lookup;
     }

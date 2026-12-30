@@ -287,6 +287,21 @@ public:
     const int64_t n_expert;
 };
 
+// ubatch width used by the LES slot installer, so a cropped last layer cannot change the phase
+class llm_graph_input_moe_phase : public llm_graph_input_i {
+public:
+    llm_graph_input_moe_phase() = default;
+    virtual ~llm_graph_input_moe_phase() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * n_tokens = nullptr; // I32 [1]
+
+    uint32_t n_tokens_ub = 0;
+};
+
 // true if the device of the buffer does not use it in place: a CPU buffer, or a host buffer that the GPU does not accept
 // the ops that read the buffer run on the CPU, or on a GPU after a copy
 bool llm_graph_buffer_cpu_only(ggml_backend_buffer_t buf);
@@ -1197,6 +1212,7 @@ struct llm_graph_context {
     const llama_moe_cache        * moe_cache;
     llama_moe_slot_runtime       * moe_slots;
     bool                           moe_decode_phase;
+    ggml_tensor *                  moe_phase = nullptr;
 
     const llama_hadamard * hdmd;
 

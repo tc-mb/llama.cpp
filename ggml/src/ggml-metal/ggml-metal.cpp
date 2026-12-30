@@ -1012,7 +1012,7 @@ static ggml_backend_buffer_type_t ggml_backend_metal_device_get_shared_buffer_ty
 
 static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "ggml_backend_dev_get_shared_buffer_type") == 0) {
-        return (void *) ggml_backend_metal_device_get_shared_buffer_type;
+        return (void *)ggml_backend_metal_device_get_shared_buffer_type;
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_metal_get_features;

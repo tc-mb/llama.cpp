@@ -52,12 +52,6 @@ public:
     static std::unique_ptr<llama_moe_experts> from_layout(
             const std::string & layout_json, const std::string & path_model);
 
-    // Resolve the absolute offsets of every entry carried by `packed_tensor_name`,
-    // now that the loader knows where that tensor lives.
-    void bind_region(const std::string & packed_tensor_name,
-                     size_t tensor_offset,
-                     const std::string & path);
-
     // Carrier tensor names, deduplicated and sorted.
     std::vector<std::string> region_names() const;
 
@@ -67,6 +61,13 @@ public:
 
 private:
     llama_moe_experts() = default;
+
+    void check_carrier(const llama_model_loader & ml, const std::string & name) const;
+    void check_data(llama_model_loader & ml, const std::vector<std::string> & names) const;
+
+    void bind_region(const std::string & packed_tensor_name,
+                     size_t tensor_offset,
+                     const std::string & path);
 
     int32_t n_expert = 0;
     int32_t n_expert_used = 0;

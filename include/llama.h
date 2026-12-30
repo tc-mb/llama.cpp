@@ -359,28 +359,10 @@ extern "C" {
         // override key-value pairs of the model meta data
         const struct llama_model_kv_override * kv_overrides;
 
-        // LES MoE expert slots: number of resident routed expert slots in the shared slot bank.
-        //
-        // The expert layout is always declared by the model file itself (`les.moe.layout`).
-        // A non-zero bank streams the expert bytes through the slot bank (packed preadv into
-        // host-addressable slot tensors); zero maps the experts with the file. A non-zero bank
-        // on a model that declares no layout is rejected at load time, and it cannot be combined
-        // with the official MoE cache (moe_cache_size).
-        // Each context allocates its own bank and decode windows.
-        int32_t moe_slot_bank;
-
-        // LES per-layer decode window: number of resident expert slots **per layer** that
-        // persist across steps. The decode window tensors are separate views after the
-        // shared prefill region of each expert family, so a prefill cannot overwrite them.
-        // Zero = off (no per-layer window). Clamped to [n_expert_used, 1024] per layer and
-        // may be overridden by LLAMA_MOE_DECODE_WINDOW.
-        int32_t moe_decode_window;
-
-        // LES prefill-resident writeback: after a prefill layer, copy up to N experts per
-        // layer from the prefill slots into that layer's decode window, so the next step
-        // hits them without reading the file again. Zero = off; needs moe_decode_window.
-        // May be overridden by LLAMA_MOE_PREFILL_RESIDENT.
-        int32_t moe_prefill_resident;
+        // LES expert slots require a packed expert layout
+        int32_t moe_slot_bank;        // shared resident expert slots, 0 = disabled
+        int32_t moe_decode_window;    // resident expert slots per layer, 0 = off
+        int32_t moe_prefill_resident; // max experts copied per layer into the decode window after prefill, 0 = off
 
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights

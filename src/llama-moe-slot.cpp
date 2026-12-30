@@ -47,16 +47,7 @@ struct iovec {
 
 namespace {
 
-// Parallel pread threads per layer wave.
-//
-// This path is bandwidth-bound (decode time tracks the total bytes read, not the critical-path
-// bytes), so storage concurrency decides whether raising this helps at all. It is a tunable
-// rather than a constant so it can be swept without a rebuild: set LLAMA_MOE_IO_THREADS.
-//
-// Device sweep on iPhone 18 Pro Max (cold reads with F_NOCACHE, random 1008 KiB blocks,
-// 1 GiB per group): 1 thread 2.84, 2 -> 3.12, 4 -> 4.29, 8 -> 4.99 GB/s. 8 is the measured
-// peak on that device. Other platforms may have a different optimum; the default is kept
-// configurable for that reason.
+// Parallel pread threads per layer wave. Override with LLAMA_MOE_IO_THREADS.
 constexpr int kLesIoThreadsDefault = 8;
 
 int les_io_threads() {
@@ -68,7 +59,6 @@ int les_io_threads() {
     return n;
 }
 
-// default on; only an explicit "0" turns the switch off
 bool moe_env_on(const char * name, bool default_on) {
     const char * s = std::getenv(name);
     if (!s || !*s) {
@@ -94,35 +84,24 @@ int moe_prefill_prefetch_concurrency() {
 
 // slot_to_expert sentinel: free slot, may be allocated
 constexpr int32_t kSlotFree = -1;
-// slot claimed by an asynchronous prefetch (reserved for block 5; main allocation/eviction
-// skips it so a worker's in-flight write is never overwritten)
+// slot claimed by an asynchronous prefetch; main allocation/eviction skips it so a worker's in-flight write is never overwritten
 constexpr int32_t kSlotPending = -2;
 
 // One I/O wave per layer. A layer's unique expert set never exceeds n_slots; when the bank is
 // larger than 256 the wave loop splits the read into chunks with one join per boundary.
 constexpr int kLesIoChunk = 256;
 
-// Persistent I/O thread pool.
-//
-// Previously every layer created and joined its own threads: 40 layers meant 160 thread
-// lifecycles while each read only takes a few tens of ms, so the creation cost landed on the
-// critical path. This pool distributes work from an atomic cursor and counts completions.
-// Correctness relies on three things:
-//   1. submit is serialized by submit_mtx, only one run() is in flight at a time
-//   2. the generation counter is bumped on every run and is the workers' wake signal
-//   3. the caller waits for cur_left to reach zero before returning, so cur_* is stable
-class LesIoPool {
+// Persistent I/O thread pool. submit is serialized, generation wakes the workers, and the caller waits for cur_left.
+class les_io_pool {
 public:
-    static LesIoPool & get() {
-        static LesIoPool pool;
+    static les_io_pool & get() {
+        static les_io_pool pool;
         return pool;
     }
 
-    // Second, independent pool for the lookahead prefetch worker. It must not share the main
-    // pool: the main thread holds a layer mutex while it installs pending experts through
-    // get(), and a lookahead helper blocking on that same layer mutex would deadlock it.
-    static LesIoPool & get_lookahead() {
-        static LesIoPool pool;
+    // Independent pool for lookahead prefetch. The main thread holds a layer mutex while installing through get(); sharing the main pool would deadlock.
+    static les_io_pool & get_lookahead() {
+        static les_io_pool pool;
         return pool;
     }
 
@@ -167,7 +146,7 @@ public:
         cur_invoke = nullptr;
     }
 
-    ~LesIoPool() {
+    ~les_io_pool() {
         {
             std::lock_guard<std::mutex> lk(go_mtx);
             stop = true;
@@ -182,9 +161,9 @@ public:
     }
 
 private:
-    LesIoPool() = default;
-    LesIoPool(const LesIoPool &) = delete;
-    LesIoPool & operator=(const LesIoPool &) = delete;
+    les_io_pool() = default;
+    les_io_pool(const les_io_pool &) = delete;
+    les_io_pool & operator=(const les_io_pool &) = delete;
 
     template <typename Fn>
     static void invoke_impl(const void * ctx, int i) {
@@ -259,22 +238,20 @@ void moe_log(const char * fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    // print to stderr as well: frontend log callbacks may drop plain LLAMA_LOG_INFO lines
-    fprintf(stderr, "[les] %s\n", buf);
-    fflush(stderr);
     LLAMA_LOG_INFO("[les] %s\n", buf);
 }
 
-// Cross-layer lookahead prefetch (decode only, window mode).
-//
-// The model graph computes the next MoE layer's top-K expert ids from the current hidden
-// state (the next layer's router applied to this layer's normed hidden state) and attaches
-// them to this layer's slot-mapping CPU op. After this layer has delivered its own experts
-// to the GPU, the worker can continue filling the next layer's decode window.
-//
-// The worker claims a slot in the target layer's window under that layer's mutex
-// (kSlotPending), reads outside the lock, and publishes under the lock. It never waits for
-// the main thread to finish a layer. The main path can wait briefly for pending reads.
+void moe_log_debug(const char * fmt, ...) {
+    char buf[768];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    LLAMA_LOG_DEBUG("[les] %s\n", buf);
+}
+
+// The next layer's router predicts experts from the current hidden state.
+// The worker claims and publishes under the layer lock, but reads outside it.
 struct lookahead_expert_prefetch {
     static constexpr int32_t kMaxDepth = 16;
 
@@ -369,7 +346,7 @@ struct lookahead_expert_prefetch {
 
     void report() const {
         if (adaptive) {
-            moe_log("decode-adapt: busy=%llu idle=%llu",
+            moe_log_debug("decode-adapt: busy=%llu idle=%llu",
                     (unsigned long long) trimmed_busy, (unsigned long long) trimmed_idle);
         }
         const uint64_t n_ev_saved  = n_evict_saved.load(std::memory_order_relaxed);
@@ -513,7 +490,7 @@ struct lookahead_expert_prefetch {
             // The lookahead worker has its own persistent pool (get_lookahead): it must not
             // run inside the main pool, whose tasks can block on a layer mutex that the main
             // thread holds while it waits for the pool.
-            LesIoPool::get_lookahead().run(n, n_th, [&](int k) { read_at(k); });
+            les_io_pool::get_lookahead().run(n, n_th, [&](int k) { read_at(k); });
             {
                 std::lock_guard<std::mutex> lk(mtx);
                 job_running = false;
@@ -632,8 +609,6 @@ public:
         int n_th = 0;
         int64_t wall_ns = 0;
         int64_t pread_sum_ns = 0;
-        int64_t wincopy_sum_ns = 0;
-        size_t wincopy_bytes = 0;
         size_t bytes = 0;
     };
 
@@ -698,13 +673,7 @@ public:
     int first_moe_layer = -1;
     int last_moe_layer = -1;
 
-    // total I/O accounting (main path), see readv_span
-    std::atomic<uint64_t> io_bytes_all{0};
-    std::atomic<uint64_t> io_calls_all{0};
     std::atomic<int64_t>  process_ns{0};
-    std::atomic<int64_t>  readids_ns{0};
-    std::atomic<int64_t>  install_ns{0};
-    std::atomic<int64_t>  writeids_ns{0};
     io_stats stats;
 
     // page cache policy: last requested F_NOCACHE state (see nocache_mode)
@@ -718,27 +687,22 @@ public:
     int32_t window_max_rows = 1;
     // prefetch staging slots per layer (K); every decode view is c_layer + K slots wide
     int32_t prefetch_slots = 0;
-    // unified LRU: prefetch and the main path share the whole window (c + K); `=0`
-    // (LLAMA_MOE_PREFETCH_UNIFIED=0) partitions it instead: the main path uses [0, c) and
-    // prefetch uses the tail K slots (A/B switch only)
+    // Partitioned mode reserves the last K slots for prefetch.
     bool prefetch_unified = true;
     // prefill bank layout: pf_k = n_slots / n_expert (shared whole bank when pf_k < 2)
     int32_t pf_k = 1;
-    // prefill cross-layer prefetch (block 12): requires the shared prefill bank and a decode
-    // window (pf_k >= 2 is the per-layer sub-segment layout, which is not supported here)
+    // prefill cross-layer prefetch: requires the shared prefill bank and a decode window
     bool prefill_pf = false;
     std::atomic<bool> stop_prefill{false};
     std::future<void> prefill_reads;
     std::vector<pending_install> prefill_batch;
     int32_t prefill_target = -1;
 
-    // prefill-resident writeback (block 13): experts per layer copied into the decode window
+    // prefill-resident writeback: experts per layer copied into the decode window
     int32_t promote_budget = 0;
     bool promote_src_any = false;
     std::atomic<uint64_t> promote_moved{0};
     std::atomic<uint64_t> promote_bytes{0};
-    std::atomic<uint64_t> wincopy_ns{0};
-    std::atomic<uint64_t> wincopy_bytes{0};
     uint64_t pf_unique = 0;
     uint64_t pf_disk = 0;
     uint64_t pf_win = 0;
@@ -845,8 +809,14 @@ public:
                 break;
             }
         }
-        moe_log("init pack=on pack_layers=%d/%d bank=%d shared=on experts=%d io_threads=%d stride0=%zu preadv=on",
-                n_enabled, n_enabled, (int) n_slots, (int) n_expert, les_io_threads(), stride0);
+        moe_log("init pack=on pack_layers=%d/%d bank=%d shared=on experts=%d io_threads=%d stride0=%zu %s",
+                n_enabled, n_enabled, (int) n_slots, (int) n_expert, les_io_threads(), stride0,
+#ifdef _WIN32
+                "read=overlapped"
+#else
+                "preadv=on"
+#endif
+                );
 #ifdef F_NOCACHE
         moe_log("experts page cache policy: %s",
                 nocache_mode() < 0 ? "auto (prefill bypass, decode page cache)" :
@@ -889,11 +859,8 @@ public:
                     les_io_threads());
         }
 
-        // prefill-resident writeback (block 13): copy up to N experts per layer from the
-        // just-installed prefill slots into the layer's decode window (pure memcpy, no disk).
-        // Only enabled when the window tensors and the prefill views are disjoint in memory;
-        // otherwise keeping the mapping across the prefill->decode switch would read stale
-        // bytes silently.
+        // Prefill-resident writeback copies installed prefill slots into the decode window.
+        // The window and prefill views must be disjoint; otherwise the kept mapping would be stale.
         {
             promote_budget = config.prefill_resident;
             promote_src_any = windows_disjoint_from_bank();
@@ -935,10 +902,10 @@ public:
         }
         lookahead.report();
         if (retain_reuse) {
-            moe_log("decode-reuse: boosted=%llu", (unsigned long long) reuse_boosts);
+            moe_log_debug("decode-reuse: boosted=%llu", (unsigned long long) reuse_boosts);
         }
         if (!bank_resident.empty()) {
-            moe_log("decode-bank-l0: hits=%llu loads=%llu", (unsigned long long) bank_hits, (unsigned long long) bank_loads);
+            moe_log_debug("decode-bank-l0: hits=%llu loads=%llu", (unsigned long long) bank_hits, (unsigned long long) bank_loads);
         }
         if (promote_budget > 0 && promote_moved.load(std::memory_order_relaxed) > 0) {
             moe_log("prefill-resident: moved=%llu bytes=%.1fMiB",
@@ -1022,11 +989,7 @@ public:
     }
 
     // Keep kSlotPending: an async prefetch worker has claimed that slot and is writing it.
-    // `keep_promoted` is only for the prefill -> decode switch: re-register the slots that
-    // this frame's prefill wrote back into the decode window (pure integer work). Those
-    // slots were never touched by prefill (prefill uses the shared prefill views, decode
-    // uses the decode views, verified disjoint at init), so dropping the mapping would just
-    // make the next step read them from the file again.
+    // keep_promoted is only for the prefill -> decode switch: keep the writeback mapping.
     void clear_layer_cache(layer_state & st, bool keep_promoted = false) {
         std::vector<std::pair<int32_t, int32_t>> keep;
         if (keep_promoted) {
@@ -1058,8 +1021,6 @@ public:
             return 0;
         }
         {
-            // Default unified LRU: prefetch and the cache share the whole window (c + K).
-            // LLAMA_MOE_PREFETCH_UNIFIED=0 falls back to the partitioned layout (A/B only).
             const char * u = std::getenv("LLAMA_MOE_PREFETCH_UNIFIED");
             prefetch_unified = !(u && *u && *u == '0');
             moe_log("decode-cache: %s (window %d slots/layer, K=%d)",
@@ -1126,13 +1087,8 @@ public:
         return cache_min;
     }
 
-    // Claim a slot in the target layer's decode window for an asynchronous prefetch.
-    // The caller must hold st.mutex. The slot is marked kSlotPending until the read finishes;
-    // main-path allocation/eviction skips pending slots so an in-flight write is never
-    // overwritten. A speculative read may only evict an unprotected resident: an entry in
-    // `keep` (the target layer's prediction set, which the main path is about to need) is
-    // skipped. Returns -1 when the expert is already in the window, there is no room, or
-    // every evictable slot is protected.
+    // Caller holds st.mutex. Pending slots and experts in keep cannot be evicted.
+    // Return -1 if the expert is present or no slot is available.
     int32_t claim_slot_in_window(layer_state & st, int32_t expert,
                                  const std::vector<int32_t> & keep) {
         if (decode_window <= 0 || expert < 0 || expert >= n_expert) {
@@ -1213,10 +1169,7 @@ public:
         return true;
     }
 
-    // Run one prefetch job item: claim a slot in the target layer's window (protecting the
-    // target's prediction set `keep`), read into the decode view outside the layer lock,
-    // then publish. On a failed read the claimed slot is released (never left kSlotPending
-    // forever) before the error propagates.
+    // Release the pending slot on failure so the main path can retry.
     bool install_prefetch_into_window(int layer, int32_t expert, const std::vector<int32_t> & keep) {
         if (layer < 0 || layer >= (int) layers.size() || decode_window <= 0 || prefetch_slots <= 0) {
             return false;
@@ -1225,9 +1178,7 @@ public:
         if (!st.enabled || expert < 0 || expert >= n_expert) {
             return false;
         }
-        // Yield to a main-path install that is reading right now (bounded wait, 0.5 ms) so the
-        // critical-path reads go first on the SSD. On by default; LLAMA_MOE_IO_PRIORITY=0
-        // disables the switch for A/B.
+        // Give demand reads up to 0.5 ms of priority over prefetch.
         static const bool io_priority = [] {
             const char * e = std::getenv("LLAMA_MOE_IO_PRIORITY");
             return !(e && e[0] == '0');
@@ -1306,12 +1257,7 @@ public:
         }
     }
 
-    // LLAMA_MOE_F_NOCACHE: whether experts reads bypass the page cache.
-    //   unset / "auto" -> on for prefill (large sequential working set), off for decode
-    //   "0"            -> never bypass
-    //   "1"            -> always bypass
-    // F_NOCACHE only exists on macOS/iOS; on other platforms this is a no-op and the
-    // effective mode is logged as page cache.
+    // In auto mode, bypass the page cache for prefill and allow it for decode.
     static int nocache_mode() {
         static const int m = [] {
 #ifdef F_NOCACHE
@@ -1360,15 +1306,7 @@ public:
     }
 
 #ifdef _WIN32
-    // Phase policy for the packed expert file on Windows, mirroring the macOS F_NOCACHE
-    // auto policy:
-    //   LLAMA_MOE_DIRECT_IO unset / "auto" -> direct I/O for prefill, page cache for decode
-    //   "1"                                -> direct I/O (FILE_FLAG_NO_BUFFERING) always
-    //   "0"                                -> buffered overlapped reads always
-    // LLAMA_MOE_F_NOCACHE (the macOS switch) is honoured as a fallback when
-    // LLAMA_MOE_DIRECT_IO is not set. Direct I/O reads land in a sector-aligned staging
-    // buffer before being copied into the slot tensors; buffered reads go straight into the
-    // slot tensors through the page cache.
+    // Match the prefill and decode policy of F_NOCACHE unless explicitly overridden.
     static int win_direct_env() {
         static const int m = [] {
             const char * e = std::getenv("LLAMA_MOE_DIRECT_IO");
@@ -1502,10 +1440,7 @@ public:
         return (size_t) n;
     }
 
-    // Unbuffered read: FILE_FLAG_NO_BUFFERING requires sector-aligned file offset, transfer
-    // size and destination buffer, while the expert spans and slot tensors are only 32-byte
-    // aligned. Read the aligned superset into a per-thread aligned staging buffer in one call,
-    // then copy each iovec segment into its slot.
+    // FILE_FLAG_NO_BUFFERING requires sector alignment. Read into aligned staging memory, then scatter into the slots.
     static void readv_span_direct(HANDLE h, size_t align, size_t offset, const struct iovec * iov, int niov) {
         size_t total = 0;
         for (int i = 0; i < niov; ++i) {
@@ -1557,8 +1492,6 @@ public:
         for (int i = 0; i < niov; ++i) {
             total += iov[i].iov_len;
         }
-        io_bytes_all.fetch_add(total, std::memory_order_relaxed);
-        io_calls_all.fetch_add(1, std::memory_order_relaxed);
 #ifdef _WIN32
         if (want_direct && file.direct_align > 0) {
             readv_span_direct(file.direct, file.direct_align, offset, iov, niov);
@@ -1584,9 +1517,7 @@ public:
             }
             int64_t result = 0;
 #ifdef _WIN32
-            // OVERLAPPED ReadFile with an explicit offset on a FILE_FLAG_OVERLAPPED handle:
-            // concurrent reader threads can have multiple reads in flight without a shared
-            // file pointer (replaces the old _lseeki64 + _read under a global mutex).
+            // Explicit offsets let concurrent readers share the handle.
             result = (int64_t) win_read_at(file.buffered, (uint64_t) (offset + done), cur[0].iov_base, cur[0].iov_len, offset + done);
 #else
             result = preadv(file.handle, cur, cn, (off_t) (offset + done));
@@ -1713,9 +1644,7 @@ public:
             t.n_th = 1;
             const int64_t wall0 = now_ns();
             if (item.window_slot >= 0) {
-                const int64_t tw0 = now_ns();
-                t.wincopy_bytes = copy_slot(state, item.slot, item.window_slot, false);
-                t.wincopy_sum_ns = now_ns() - tw0;
+                copy_slot(state, item.slot, item.window_slot, false);
                 t.n = 1;
                 t.n_win = 1;
             } else {
@@ -1729,16 +1658,12 @@ public:
 
         std::vector<std::string> errs((size_t) n);
         std::vector<int64_t> dts((size_t) n, 0);
-        std::vector<int64_t> win_dts((size_t) n, 0);
-        std::vector<size_t> win_bytes((size_t) n, 0);
         auto read_one = [&](int i) {
             try {
                 const auto & item = pending[(size_t) i];
                 if (item.window_slot >= 0) {
                     // the layer lock pins published window slots until this wave has joined
-                    const int64_t tw0 = now_ns();
-                    win_bytes[(size_t) i] = copy_slot(state, item.slot, item.window_slot, false);
-                    win_dts[(size_t) i] = now_ns() - tw0;
+                    copy_slot(state, item.slot, item.window_slot, false);
                 } else {
                     dts[(size_t) i] = read_expert_directv(state, item.expert, item.slot, window_mode);
                 }
@@ -1747,11 +1672,8 @@ public:
             }
         };
 
-        // speculative prefetch (stop != nullptr): the next layer stops whatever is not yet
-        // claimed. Must not run in LesIoPool: the regular read owns the pool and a pool
-        // thread taking the layer lock would deadlock with the main path. Own threads, and
-        // check stop before claiming the next item. Already-claimed reads finish; after the
-        // join only the claimed prefix is kept.
+        // A worker in the demand pool could block on the layer lock held by the caller.
+        // Use separate threads and keep only the prefix claimed before cancellation.
         if (stop) {
             t.n_th = std::max(1, std::min(readers, n));
             const int64_t wall0 = now_ns();
@@ -1786,8 +1708,6 @@ public:
                 t.n += pending[i].window_slot < 0;
                 t.n_win += pending[i].window_slot >= 0;
                 t.pread_sum_ns += dts[i];
-                t.wincopy_sum_ns += win_dts[i];
-                t.wincopy_bytes += win_bytes[i];
             }
             t.bytes = (size_t) t.n * state.pack_bytes;
             return t;
@@ -1795,7 +1715,7 @@ public:
 
         t.n_th = std::max(1, std::min(readers, n));
         const int64_t wall0 = now_ns();
-        LesIoPool::get().run(n, t.n_th, [&](int i) { read_one(i); });
+        les_io_pool::get().run(n, t.n_th, [&](int i) { read_one(i); });
         t.wall_ns = now_ns() - wall0;
 
         for (int i = 0; i < n; ++i) {
@@ -1803,8 +1723,6 @@ public:
                 throw std::runtime_error(errs[(size_t) i]);
             }
             t.pread_sum_ns += dts[(size_t) i];
-            t.wincopy_sum_ns += win_dts[(size_t) i];
-            t.wincopy_bytes += win_bytes[(size_t) i];
             if (pending[(size_t) i].window_slot >= 0) {
                 t.n_win++;
             }
@@ -1849,8 +1767,6 @@ public:
             total.n_th = std::max(total.n_th, t.n_th);
             total.wall_ns += t.wall_ns;
             total.pread_sum_ns += t.pread_sum_ns;
-            total.wincopy_sum_ns += t.wincopy_sum_ns;
-            total.wincopy_bytes += t.wincopy_bytes;
             total.bytes += t.bytes;
         }
         return total;
@@ -1892,12 +1808,8 @@ public:
         }
     }
 
-    // Prefill slot assignment (block 13): the shared prefill bank is shared by every layer
-    // and the decode window is a separate memory range, so the prefill slots can be
-    // reclaimed per layer while the window mapping stays intact for the next decode step.
-    // If a needed expert is already in the layer's decode window, the pending item records
-    // its window slot and the install copies the bytes instead of reading the file.
-    // Returns the still-free prefill slots (handed to prefetch_next for the next layer).
+    // Preserve the decode mapping across layers. Copy window hits into the shared bank
+    // and leave unused slots for the next layer's prefetch.
     std::vector<int32_t> map_prefill(int layer, int32_t rows, bool predict,
             const std::vector<int32_t> & experts, const std::vector<int32_t> & request_index,
             std::vector<int32_t> & slots, std::vector<pending_install> & pending) {
@@ -1943,7 +1855,7 @@ public:
         return free_slots;
     }
 
-    // Launch the speculative cross-layer prefetch for the next layer (block 12). Runs in a
+    // Launch the speculative cross-layer prefetch for the next layer. Runs in a
     // std::future so the current layer's GPU work overlaps with it; the next layer stops and
     // joins it at process() entry (only the already-claimed prefix is kept).
     void prefetch_next(int32_t layer, int32_t rows, std::vector<int32_t> & free_slots,
@@ -2002,23 +1914,18 @@ public:
     // not a hit: prefill_target is reset and this layer reads what it needs normally.
     void join_prefill_prefetch() {
         if (prefill_reads.valid()) {
-            const int64_t start = now_ns();
             stop_prefill.store(true, std::memory_order_relaxed);
             try {
                 prefill_reads.get();
             } catch (const std::runtime_error &) {
                 prefill_target = -1;
             }
-            install_ns.fetch_add(now_ns() - start, std::memory_order_relaxed);
         } else {
             prefill_target = -1;
         }
     }
 
-    // Copy the experts this prefill layer used into its decode window (block 13). The source
-    // is the prefill slot that was just installed, so this is pure memcpy (no disk). Protected
-    // slots (promoted) are re-registered on the prefill -> decode switch.
-    // Caller holds state.mutex.
+    // Caller holds state.mutex. Promoted slots survive the switch to decode.
     void promote_prefill_to_window(int32_t layer, const std::vector<int32_t> & experts,
                                    const std::vector<int32_t> & slots) {
         if (promote_budget <= 0) {
@@ -2167,19 +2074,31 @@ public:
     }
 };
 
+static int32_t moe_phase_tokens(const ggml_tensor * phase) {
+    int32_t n_tokens = 0;
+    if (phase->data && (!phase->buffer || ggml_backend_buffer_is_host(phase->buffer))) {
+        n_tokens = *(const int32_t *) phase->data;
+    } else {
+        ggml_backend_tensor_get(phase, &n_tokens, 0, sizeof(n_tokens));
+    }
+    return n_tokens;
+}
+
 void llama_moe_slot_runtime::map_custom(
         ggml_tensor * dst,
-        const ggml_tensor * src,
+        const ggml_tensor * a,
+        const ggml_tensor * b,
         int ith,
         int nth,
         void * userdata) {
-    map_custom_lookahead(dst, src, nullptr, ith, nth, userdata);
+    map_custom_lookahead(dst, a, nullptr, b, ith, nth, userdata);
 }
 
 void llama_moe_slot_runtime::map_custom_lookahead(
         ggml_tensor * dst,
         const ggml_tensor * a,
         const ggml_tensor * b,
+        const ggml_tensor * c,
         int ith,
         int nth,
         void * userdata) {
@@ -2189,7 +2108,7 @@ void llama_moe_slot_runtime::map_custom_lookahead(
     }
     auto * data = static_cast<llama_moe_slot_runtime::impl::map_userdata *>(userdata);
     const int64_t t0 = now_ns();
-    data->runtime->process(data->layer, a, dst, b);
+    data->runtime->process(data->layer, a, dst, b, moe_phase_tokens(c));
     data->runtime->add_process_ns(now_ns() - t0);
 }
 
@@ -2263,10 +2182,6 @@ int llama_moe_slot_runtime::window_max_rows() const {
     return pimpl->window_max_rows;
 }
 
-bool llama_moe_slot_runtime::lookahead_prefetch_enabled() const {
-    return pimpl->lookahead.enabled;
-}
-
 int llama_moe_slot_runtime::lookahead_prefetch_depth() const {
     return pimpl->lookahead.enabled ? (int) pimpl->lookahead.depth : 0;
 }
@@ -2303,23 +2218,22 @@ ggml_tensor * llama_moe_slot_runtime::build_lookahead_only(ggml_context * ctx, g
 ggml_tensor * llama_moe_slot_runtime::build_slot_ids_tensor(
         ggml_context * ctx,
         ggml_tensor * expert_ids,
-        int layer) {
-    if (!uses_layer(layer)) {
-        return expert_ids;
-    }
+        int layer,
+        ggml_tensor * phase) {
     ggml_tensor * pred = pimpl->lookahead_pending;
     pimpl->lookahead_pending = nullptr;
     if (pimpl->lookahead.enabled && pred) {
-        return ggml_map_custom2(ctx, expert_ids, pred, map_custom_lookahead, 1, &pimpl->userdata[(size_t) layer]);
+        return ggml_map_custom3(ctx, expert_ids, pred, phase, map_custom_lookahead, 1, &pimpl->userdata[(size_t) layer]);
     }
-    return ggml_map_custom1(ctx, expert_ids, map_custom, 1, &pimpl->userdata[(size_t) layer]);
+    return ggml_map_custom2(ctx, expert_ids, phase, map_custom, 1, &pimpl->userdata[(size_t) layer]);
 }
 
 void llama_moe_slot_runtime::process(
         int layer,
         const ggml_tensor * expert_ids,
         ggml_tensor * slot_ids,
-        const ggml_tensor * lookahead_pred) {
+        const ggml_tensor * lookahead_pred,
+        int32_t n_tokens_ub) {
     impl & p = *pimpl;
     if (!uses_layer(layer) ||
         expert_ids->type != GGML_TYPE_I32 ||
@@ -2329,43 +2243,30 @@ void llama_moe_slot_runtime::process(
         throw std::runtime_error(format(
             "invalid MoE slot map tensors at layer %d type=%s/%s shape=%lldx%lld vs %lldx%lld",
             layer,
-            ggml_type_name(expert_ids ? expert_ids->type : GGML_TYPE_COUNT),
-            ggml_type_name(slot_ids ? slot_ids->type : GGML_TYPE_COUNT),
-            expert_ids ? (long long) expert_ids->ne[0] : -1,
-            expert_ids ? (long long) expert_ids->ne[1] : -1,
-            slot_ids ? (long long) slot_ids->ne[0] : -1,
-            slot_ids ? (long long) slot_ids->ne[1] : -1));
+            ggml_type_name(expert_ids->type),
+            ggml_type_name(slot_ids->type),
+            (long long) expert_ids->ne[0],
+            (long long) expert_ids->ne[1],
+            (long long) slot_ids->ne[0],
+            (long long) slot_ids->ne[1]));
     }
 
     auto & state = p.layers[(size_t) layer];
     const int32_t n_rows = (int32_t) expert_ids->ne[1];
 
-    // Start of a new ubatch: flush the previous ubatch's stats and remember this ubatch's
-    // token count HERE (before deriving the phase), not after the layer runs. The last layer
-    // of a multi-token prefill ubatch can be skipped (cropped to 0 rows / not called), so
-    // the previous ubatch's stats may still be pending at this first MoE layer; reading the
-    // stale token count there would classify this ubatch with the previous one's width and
-    // disagree with the graph phase (moe_decode_phase).
+    // Phase uses the graph ubatch width, matching moe_decode_phase. The last layer may collect fewer rows.
     if (layer == p.first_moe_layer) {
         if (p.cur.n_layers > 0) {
             p.flush_ubatch();
         }
-        if (n_rows <= 1) {
+        if (n_tokens_ub <= 1) {
             p.n_decode_step++;
         } else {
             p.n_prefill_ubatch++;
         }
-        p.cur.n_tokens = n_rows;
+        p.cur.n_tokens = n_tokens_ub;
     }
 
-    // the stage is judged on the ubatch-level token count, not the rows of this layer: the
-    // last layer may collect fewer rows (inp_out_ids), which must not change the phase
-    const int32_t n_tokens_ub = p.cur.n_layers > 0 ? p.cur.n_tokens : n_rows;
-
-    // Per-layer decode window: small batches use each layer's own view and keep their
-    // slot mapping across steps; large batches (prefill) use the shared bank and clear it per
-    // layer. This must match the graph phase (moe_decode_phase): same window_max_rows and
-    // ubatch width. A mismatch would run a layer against the wrong slot segment.
     const bool window_mode = p.decode_window > 0 && n_tokens_ub <= p.window_max_rows;
 
     // auto mode: bypass the page cache for prefill (large working set), use it for decode
@@ -2377,10 +2278,8 @@ void llama_moe_slot_runtime::process(
         }
     }
 
-    // Prefill cross-layer prefetch (block 12): stop and join the speculative batch issued by
-    // the previous layer before taking the layer lock. Only the claimed prefix is kept; a
-    // failed speculative batch is not a hit (prefill_target resets and this layer reads what
-    // it needs normally). Only prefill (not the decode window) uses this path.
+    // Join the previous layer's speculative prefetch before taking the layer lock.
+    // A failed batch is not a hit; this layer then reads what it needs.
     p.join_prefill_prefetch();
     const bool reuse_windows = p.decode_window > 0;
     const bool separate_prefill = reuse_windows && !window_mode && p.pf_k < 2;
@@ -2389,11 +2288,7 @@ void llama_moe_slot_runtime::process(
         p.prefill_target = -1;
     }
 
-    // Entering the window phase (prefill -> decode): the mappings left by prefill refer to
-    // the shared prefill region, which is separate memory from the decode windows, so every
-    // layer's mapping is stale. Clear all layers once. When entering prefill the per-layer
-    // clear below handles each layer as it runs. Unless LLAMA_MOE_KEEP_DECODE=1, in which
-    // case the mapping is kept (the windows were not touched by prefill).
+    // On entry to decode, discard stale mappings but keep promoted slots.
     bool clear_current = false;
     if (window_mode && !p.was_window) {
         static const bool keep_decode = [] {
@@ -2432,32 +2327,18 @@ void llama_moe_slot_runtime::process(
     std::unique_lock<std::mutex> lock(state.mutex);
     p.active_layer.store(layer, std::memory_order_relaxed);
 
-    // Shared bank (prefill phase): all layers are views of the same physical slot tensors, so
-    // the mapping of one layer is invalidated by the next layer's reads: clear it on every
-    // call. Decode reuse comes from the per-layer windows instead.
-    // separate_prefill does NOT clear: expert_to_slot is still the decode window mapping,
-    // and map_prefill uses it to copy window hits into the prefill slots instead of reading
-    // the file again. Prefill hits are tracked by prefill_batch, not by this table.
+    // The next layer overwrites the shared bank. With separate prefill, the map still refers to the decode window.
     if ((!window_mode && !clear_current && !separate_prefill) || clear_current) {
         p.clear_layer_cache(state, /*keep_promoted=*/clear_current);
     }
 
-    // Arm the lookahead prefetch for the next MoE layer as early as possible: the worker
-    // then reads the predicted experts while the main path maps and installs this layer's
-    // experts and while the GPU computes. The prediction tensor is the next layer's router
-    // top-K over this layer's normed hidden state; the real routing below is unchanged.
+    // Overlap reads for the next layer with this layer's expert loads and compute.
     if (p.lookahead.enabled && n_tokens_ub == 1 && lookahead_pred != nullptr) {
-        const int64_t t0 = now_ns();
         p.read_i32_ids(lookahead_pred, p.scratch_pred);
-        p.readids_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
         p.arm_lookahead(layer + 1, p.scratch_pred);
     }
     auto & experts = p.scratch_experts;
-    {
-        const int64_t t0 = now_ns();
-        p.read_i32_ids(expert_ids, experts);
-        p.readids_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
-    }
+    p.read_i32_ids(expert_ids, experts);
     const size_t count = experts.size();
     auto & slots = p.scratch_slots;
     slots.resize(count);
@@ -2502,10 +2383,7 @@ void llama_moe_slot_runtime::process(
         throw bank_full();
     }
 
-    // Cache + prediction (zero I/O): the previous layer's prediction for this layer includes
-    // experts this layer has not been asked for yet but is likely to need on the next step
-    // (or later in this batch). Eviction must avoid them, otherwise the entry that was just
-    // predicted to be useful happens to be the oldest and gets swapped out.
+    // Protect the previous prediction from eviction while installing demand misses.
     auto & keep = p.scratch_keep;
     keep.clear();
     if (window_mode && p.lookahead.enabled) {
@@ -2527,10 +2405,6 @@ void llama_moe_slot_runtime::process(
     if (pending.capacity() < (size_t) std::min((int32_t) p.n_slots, p.n_expert)) {
         pending.reserve((size_t) std::min((int32_t) p.n_slots, p.n_expert));
     }
-    // Prefill with per-layer window reuse (block 13): assign the shared prefill bank slots
-    // from the top down, reusing whatever the previous layer's speculative prefetch already
-    // brought in for this layer, and copy experts that are resident in the decode window
-    // instead of reading the file.
     std::vector<int32_t> free_for_next;
     if (separate_prefill) {
         free_for_next = p.map_prefill(layer, n_rows, predict_prefill, experts, request_index, slots, pending);
@@ -2584,9 +2458,7 @@ void llama_moe_slot_runtime::process(
             // active_layer was set under this mutex. The worker cannot claim any more
             // slots for this layer, but it can publish its own disjoint pending slots.
             lock.unlock();
-            const int64_t start = now_ns();
             early = p.install_pending(state, pending, window_mode);
-            p.install_ns.fetch_add(now_ns() - start, std::memory_order_relaxed);
             lock.lock();
             pending.clear();
         }
@@ -2697,7 +2569,6 @@ void llama_moe_slot_runtime::process(
         slots[pos] = slot;
     }
 
-    const int64_t t_inst0 = now_ns();
     const impl::install_timing timing = p.install_pending(state, pending, window_mode && !bank_decode);
     guard.armed = false;
     if (bank_decode) {
@@ -2708,11 +2579,6 @@ void llama_moe_slot_runtime::process(
                 p.lookahead.n_miss_unpred.fetch_add(1, std::memory_order_relaxed);
             }
         }
-    }
-    p.install_ns.fetch_add(now_ns() - t_inst0, std::memory_order_relaxed);
-    if (timing.n_win > 0) {
-        p.wincopy_ns.fetch_add((uint64_t) timing.wincopy_sum_ns, std::memory_order_relaxed);
-        p.wincopy_bytes.fetch_add((uint64_t) timing.wincopy_bytes, std::memory_order_relaxed);
     }
     // Cross-layer prefill prefetch: launch the read for the next layer's likely experts now
     // (overlaps with this layer's GPU work); the next layer stops and joins it on entry.
@@ -2745,11 +2611,7 @@ void llama_moe_slot_runtime::process(
             }
         }
     }
-    {
-        const int64_t t0 = now_ns();
-        p.write_i32_ids(slot_ids, slots);
-        p.writeids_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
-    }
+    p.write_i32_ids(slot_ids, slots);
 
     p.cur.n_layers++;
     p.cur.unique_sum += n_unique;
