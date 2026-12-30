@@ -2518,6 +2518,27 @@ void llama_moe_slot_runtime::process(
     // in slots, including when a failed or timed-out prefetch needs a second wave.
     auto & deferred = p.scratch_deferred;
     deferred.clear();
+    // A failed wave may have partially overwritten its slots. Drop its reservations before a retry.
+    struct slot_guard {
+        impl::layer_state & state;
+        std::unique_lock<std::mutex> & lock;
+        const std::vector<impl::pending_install> & pending;
+        bool armed;
+
+        ~slot_guard() {
+            if (!armed || pending.empty()) {
+                return;
+            }
+            if (!lock.owns_lock()) {
+                lock.lock();
+            }
+            for (const auto & item : pending) {
+                state.expert_to_slot[item.expert] = kSlotFree;
+                state.slot_to_expert[item.slot] = kSlotFree;
+            }
+        }
+    } guard{state, lock, pending, !separate_prefill && !bank_decode};
+
     impl::install_timing early;
     for (size_t i = 0; !separate_prefill && !bank_decode && i < count + deferred.size(); ++i) {
         if (i == count && !pending.empty()) {
@@ -2620,6 +2641,7 @@ void llama_moe_slot_runtime::process(
                 p.lookahead.n_miss_unpred.fetch_add(1, std::memory_order_relaxed);
             }
         }
+        pending.push_back({ expert, slot });
         const int32_t evicted = state.slot_to_expert[(size_t) slot];
         if (evicted >= 0) {
             state.expert_to_slot[(size_t) evicted] = kSlotFree;
@@ -2634,11 +2656,11 @@ void llama_moe_slot_runtime::process(
         state.slot_to_expert[(size_t) slot] = expert;
         state.expert_to_slot[(size_t) expert] = slot;
         slots[pos] = slot;
-        pending.push_back({ expert, slot });
     }
 
     const int64_t t_inst0 = now_ns();
     const impl::install_timing timing = p.install_pending(state, pending, window_mode && !bank_decode);
+    guard.armed = false;
     if (bank_decode) {
         for (const auto & item : pending) {
             p.bank_resident[(size_t) item.expert] = 1;
