@@ -80,7 +80,7 @@ def launch(args,folder,case,r,arm,initial,standard_les=False):
     root=args.build/arm/'build/bin'
     exe=root/'llama-mtmd-cli'
     img,txt,_=CASES[case]
-    model=args.models/(bench.PACKED if arm in PAIR and not standard_les else bench.ORIGINAL)
+    model=args.models/(bench.PACKED if (arm in PAIR and not standard_les) or arm == 'packed' else bench.ORIGINAL)
     for f in [img,txt]:
         check(sha(ASSETS/f)==args.assets[f], 'changed input')
     proj=ASSETS/PROJECTOR
@@ -126,7 +126,7 @@ def launch(args,folder,case,r,arm,initial,standard_les=False):
     log=(folder/(arm+'.log')).read_text(errors='replace')
     for f in ('llama-mtmd-cli','libllama.','libggml-metal.','libggml-cpu.','libmtmd.'):
         check(str(root/f) in log, 'unexpected binary '+f)
-    record.update(validate(log,arm,case,standard_les))
+    record.update(validate(log,'combined' if arm == 'packed' else arm,case,standard_les))
     perf=(folder/(arm+'.time')).read_text()
     if args.refactor:
         check(record['published']>=record['pf_used']>0 and record['les_read_mib']>0, 'LES activity')

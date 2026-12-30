@@ -234,7 +234,7 @@ def launch(args, folder, case, r, label, initial, standard_les=False):
     entry = ENTRY
     bin_dir = root/('les' if args.les_update else arm)/'build/bin'
     exe = bin_dir/'llama-completion'
-    model = args.models/(bench.PACKED if les and not standard_les else bench.ORIGINAL)
+    model = args.models/(bench.PACKED if (les and not standard_les) or arm == 'packed' else bench.ORIGINAL)
     prompt = args.inputs/(case+'.txt')
     target = args.manifest['expected'][case]
     check(sha(prompt) == args.manifest['input'][prompt.name], 'prompt changed')
@@ -279,7 +279,7 @@ def launch(args, folder, case, r, label, initial, standard_les=False):
     result['involuntary'] = int(re.search(r'(\d+)\s+involuntary context switches', perf)[1])
     result['voluntary'] = int(re.search(r'(\d+)\s+voluntary context switches', perf)[1])
     result['user_s'], result['sys_s'] = map(float, re.search(r'([\d.]+) user\s+([\d.]+) sys', perf).groups())
-    result.update(validate(log, arm, case, args.openmp, mmap, mode == 'cached', standard_les))
+    result.update(validate(log, 'combined' if arm == 'packed' else arm, case, args.openmp, mmap, mode == 'cached', standard_les))
     if args.cache_test or args.les_cache_test or args.pair:
         result.update(f_nocache=meta['f_nocache'], label=label)
     if args.cache_test or (args.les_update and not les):
