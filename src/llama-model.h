@@ -18,7 +18,6 @@ struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
 struct llama_model;
-struct llama_moe_experts_entry;
 struct llama_moe_slot_config;
 
 // available models
@@ -1078,10 +1077,6 @@ struct llama_model {
     // LES slot runtime: true when the model was loaded with --moe-slot-bank
     bool moe_slot_bank_enabled() const;
     int32_t moe_slot_bank_size() const;
-    int32_t moe_experts_layer_count() const;
-    // File layout of a logical routed weight, shared by its prefill and decode views.
-    const llama_moe_experts_entry * moe_experts_entry(const char * tensor_name) const;
-
     llama_moe_slot_config moe_slot_config() const;
 
     ggml_backend_buffer_type_t select_buft(int il) const;
@@ -1089,9 +1084,6 @@ struct llama_model {
     bool has_tensor_overrides() const;
 
     const struct ggml_tensor * get_tensor(const char * name) const;
-
-    // Logical weight shape and placement for adapters, including context-owned expert weights.
-    const ggml_tensor * get_tensor_meta(const char * name, ggml_backend_buffer_type_t & buft) const;
 
     // the RoPE of a layer, used by both the model graph and the K-shift
     virtual llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const;

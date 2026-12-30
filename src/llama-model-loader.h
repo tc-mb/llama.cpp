@@ -15,7 +15,6 @@
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
-#include <utility>
 
 // lists of buffer types used for each layer
 using buft_list_t = std::vector<std::pair<ggml_backend_dev_t, ggml_backend_buffer_type_t>>;
@@ -134,8 +133,6 @@ struct llama_model_loader {
     llama_mmaps mappings;
 
     std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
-    std::set<const ggml_tensor *> packed_carriers; // only these tensors can back packed expert views
-
     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
     const llama_model_tensor_buft_override * tensor_buft_overrides;
 
@@ -249,31 +246,13 @@ struct llama_model_loader {
             bool required,
             bool allow_reshape) const;
 
-    // Get (or create) the ggml context that holds the tensor metadata for this buffer type.
-    struct ggml_context * ctx_for_buft(const llama_hparams & hparams, ggml_backend_buffer_type_t buft, bool is_lazy = false);
-
     struct ggml_tensor * create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
 
     void done_getting_tensors(bool partial = false) const;
 
-    // Account for a weight handled outside the normal loading pass.
-    void consume_weight(const std::string & name) {
-        n_created += (int) weights_map.erase(name);
-    }
-
-    // LES packed expert layout: create the tensor that carries the expert bytes of one
-    // layer (`blk.N.moe_exps_packed.weight`). It stays in weights_map, so the load
-    // places it where a standard expert tensor of `expert_type` / `expert_ne` would go.
-    std::pair<ggml_context *, ggml_tensor *> create_packed_carrier(
-        const llama_hparams & hparams, const buft_list_t * buft_list_layer, const std::string & name,
-        enum ggml_type expert_type, const std::initializer_list<int64_t> & expert_ne);
-
-    // prefetch_limit: only prefetch the file prefix up to this offset; the rest is
-    // marked lazy so that it is not populated at load time. (size_t) -1 = whole file.
-    void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr,
-                       size_t prefetch_limit = (size_t) -1);
+    void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr);
 
     // byte range within a mapped file
     struct mapping_range {

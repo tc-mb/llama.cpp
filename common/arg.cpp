@@ -2924,8 +2924,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_MOE_CACHE_FIT"));
     add_opt(common_arg(
         {"--moe-slot-bank"}, "N",
-        "LES slot bank: number of resident routed expert slots (0 = map the experts with the file; "
-        "needs a model with a Les packed expert layout; cannot be combined with --moe-cache-mib)",
+        "LES slot bank: stream standard GGUF experts into N shared slots (incompatible with --moe-cache-mib)",
         [](common_params & params, int value) {
             if (value <= 0) {
                 throw std::invalid_argument("moe-slot-bank must be positive");

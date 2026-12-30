@@ -359,14 +359,8 @@ extern "C" {
         // override key-value pairs of the model meta data
         const struct llama_model_kv_override * kv_overrides;
 
-        // LES MoE expert slots: number of resident routed expert slots in the shared slot bank.
-        //
-        // The expert layout is always declared by the model file itself (`les.moe.layout`).
-        // A non-zero bank streams the expert bytes through the slot bank (packed preadv into
-        // host-addressable slot tensors); zero maps the experts with the file. A non-zero bank
-        // on a model that declares no layout is rejected at load time, and it cannot be combined
-        // with the official MoE cache (moe_cache_size).
-        // Each context allocates its own bank and decode windows.
+        // LES: stream standard GGUF expert tensors into per-context slots (0 = off).
+        // Requires file-backed weights and cannot be combined with moe_cache_size.
         int32_t moe_slot_bank;
 
         // LES per-layer decode window: number of resident expert slots **per layer** that

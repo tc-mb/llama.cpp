@@ -2,7 +2,6 @@
 
 #include "llama-impl.h"
 #include "llama-model.h"
-#include "llama-moe-experts.h"
 
 #include <algorithm>
 #include <atomic>
@@ -33,15 +32,8 @@
 #include <malloc.h>
 #include <fcntl.h>
 #include <io.h>
-// readv_span() only reads from the first iovec on Windows; define the type so the
-// shared code compiles without <sys/uio.h>
-struct iovec {
-    void * iov_base;
-    size_t iov_len;
-};
 #else
 #include <fcntl.h>
-#include <sys/uio.h>
 #include <unistd.h>
 #endif
 
@@ -664,9 +656,7 @@ public:
         bool enabled = false;
         int32_t window_start = 0; // start slot of this layer's decode window (always 0: each layer has its own view)
         int32_t window_width = 0; // total width in slots = c_layer + prefetch staging K
-        size_t pack_base = 0;
-        size_t pack_bytes = 0;
-        std::string pack_path;
+        size_t expert_bytes = 0;
         std::vector<binding> bindings;
         std::vector<int32_t> slot_to_expert;
         int32_t * expert_to_slot = nullptr; // layer.slot_map in the cache
@@ -698,9 +688,6 @@ public:
     int first_moe_layer = -1;
     int last_moe_layer = -1;
 
-    // total I/O accounting (main path), see readv_span
-    std::atomic<uint64_t> io_bytes_all{0};
-    std::atomic<uint64_t> io_calls_all{0};
     std::atomic<int64_t>  process_ns{0};
     std::atomic<int64_t>  readids_ns{0};
     std::atomic<int64_t>  install_ns{0};
@@ -807,6 +794,9 @@ public:
 
             state.enabled = true;
             state.bindings = std::move(win.bindings);
+            for (const auto & b : state.bindings) {
+                state.expert_bytes += b.weight->nb[2];
+            }
             state.expert_to_slot = (int32_t *) win.slot_map->data;
             const auto * view = state.bindings.front().window;
             state.window_width = view ? (int32_t) view->ne[2] : 0;
@@ -832,21 +822,13 @@ public:
         decode_window = config.decode_window;
         prefetch_slots = config.prefetch_slots;
         const int32_t usable_min = resolve_decode_window();
-        bind_records();
         if (decode_window > 0) {
-            moe_log("decode-cache: %d layers bound decode tensors (base cache %d + prefetch %d slots, pack %d/%d)",
-                    n_enabled, decode_window, prefetch_slots, n_enabled, n_enabled);
+            moe_log("decode-cache: %d layers bound decode tensors (base cache %d + prefetch %d slots)",
+                    n_enabled, decode_window, prefetch_slots);
         }
-
-        size_t stride0 = 0;
-        for (const auto & layer : layers) {
-            if (layer.enabled && layer.pack_bytes > 0) {
-                stride0 = layer.pack_bytes;
-                break;
-            }
-        }
-        moe_log("init pack=on pack_layers=%d/%d bank=%d shared=on experts=%d io_threads=%d stride0=%zu preadv=on",
-                n_enabled, n_enabled, (int) n_slots, (int) n_expert, les_io_threads(), stride0);
+        const size_t stride0 = layers[first_moe_layer].expert_bytes;
+        moe_log("init gguf_layers=%d bank=%d shared=on experts=%d io_threads=%d bytes_per_expert0=%zu",
+                n_enabled, (int) n_slots, n_expert, les_io_threads(), stride0);
 #ifdef F_NOCACHE
         moe_log("experts page cache policy: %s",
                 nocache_mode() < 0 ? "auto (prefill bypass, decode page cache)" :
@@ -908,7 +890,7 @@ public:
             }
             if (promote_budget > 0) {
                 promote_budget = std::min(promote_budget, usable_min);
-                const float mib = (float) ((double) promote_budget * (double) model.moe_experts_layer_count() *
+                const float mib = (float) ((double) promote_budget * (double) n_enabled *
                                            (double) stride0 / 1024.0 / 1024.0);
                 moe_log("prefill-resident: on up to %d experts/layer written back to the decode window "
                         "(%.0f MiB memcpy per frame)",
@@ -963,32 +945,6 @@ public:
 #else
             close(item.second.handle);
 #endif
-        }
-    }
-
-    void bind_records() {
-        for (auto & st : layers) {
-            if (!st.enabled) {
-                continue;
-            }
-            // Prefill and decode read the same contiguous file record into different destinations.
-            std::sort(st.bindings.begin(), st.bindings.end(), [](const binding & a, const binding & b) {
-                return a.entry->offset < b.entry->offset;
-            });
-            const auto & first = *st.bindings.front().entry;
-            st.pack_path  = first.path;
-            st.pack_base  = first.offset;
-            st.pack_bytes = first.expert_stride;
-            size_t offset = st.pack_base;
-            for (const auto & b : st.bindings) {
-                if (b.entry->path != st.pack_path || b.entry->expert_stride != st.pack_bytes || b.entry->offset != offset) {
-                    throw std::runtime_error(format("non-contiguous expert record for '%s'", b.weight->name));
-                }
-                offset += b.entry->bytes_per_expert;
-            }
-            if (offset - st.pack_base != st.pack_bytes) {
-                throw std::runtime_error(format("incomplete expert record for '%s'", first.tensor_name.c_str()));
-            }
         }
     }
 
@@ -1253,7 +1209,7 @@ public:
             return false;
         }
         try {
-            read_expert_directv(st, expert, slot, /*window_mode=*/true);
+            read_expert(st, expert, slot, /*window_mode=*/true);
         } catch (...) {
             std::lock_guard<std::mutex> lock(st.mutex);
             st.expert_pending_slot[(size_t) expert] = -1;
@@ -1360,7 +1316,7 @@ public:
     }
 
 #ifdef _WIN32
-    // Phase policy for the packed expert file on Windows, mirroring the macOS F_NOCACHE
+    // Phase policy for GGUF expert reads on Windows, mirroring the macOS F_NOCACHE
     // auto policy:
     //   LLAMA_MOE_DIRECT_IO unset / "auto" -> direct I/O for prefill, page cache for decode
     //   "1"                                -> direct I/O (FILE_FLAG_NO_BUFFERING) always
@@ -1502,15 +1458,8 @@ public:
         return (size_t) n;
     }
 
-    // Unbuffered read: FILE_FLAG_NO_BUFFERING requires sector-aligned file offset, transfer
-    // size and destination buffer, while the expert spans and slot tensors are only 32-byte
-    // aligned. Read the aligned superset into a per-thread aligned staging buffer in one call,
-    // then copy each iovec segment into its slot.
-    static void readv_span_direct(HANDLE h, size_t align, size_t offset, const struct iovec * iov, int niov) {
-        size_t total = 0;
-        for (int i = 0; i < niov; ++i) {
-            total += iov[i].iov_len;
-        }
+    // Read the sector-aligned superset and copy only this projection to its slot.
+    static void read_span_direct(HANDLE h, size_t align, size_t offset, uint8_t * dst, size_t total) {
         const size_t a_start = offset & ~(align - 1);
         const size_t a_end   = (offset + total + align - 1) & ~(align - 1);
         const size_t a_len   = a_end - a_start;
@@ -1536,104 +1485,58 @@ public:
         while (done < a_len) {
             const size_t chunk = std::min<size_t>(a_len - done, (size_t) 0x40000000u);
             const size_t got = win_read_at(h, (uint64_t) (a_start + done), stage.ptr + done, chunk, offset);
+            done += got;
             if (got != chunk) {
-                throw std::runtime_error(format(
-                    "failed to read MoE experts at offset %zu: short direct read (%zu of %zu bytes)",
-                    offset, got, chunk));
+                if (done < offset - a_start + total) {
+                    throw std::runtime_error(format("short direct read of MoE experts at offset %zu", offset));
+                }
+                break; // alignment padding reached EOF
             }
-            done += chunk;
         }
-        size_t pos = offset - a_start;
-        for (int i = 0; i < niov; ++i) {
-            std::memcpy(iov[i].iov_base, stage.ptr + pos, iov[i].iov_len);
-            pos += iov[i].iov_len;
-        }
+        std::memcpy(dst, stage.ptr + (offset - a_start), total);
     }
 #endif
 
-    // read one contiguous file span into several disjoint buffers, adjusting the iovecs on partial reads
-    void readv_span(const moe_file & file, size_t offset, struct iovec * iov, int niov, bool want_direct = false) {
-        size_t total = 0;
-        for (int i = 0; i < niov; ++i) {
-            total += iov[i].iov_len;
-        }
-        io_bytes_all.fetch_add(total, std::memory_order_relaxed);
-        io_calls_all.fetch_add(1, std::memory_order_relaxed);
+    void read_span(const moe_file & file, size_t offset, uint8_t * dst, size_t size, bool window_mode) {
 #ifdef _WIN32
-        if (want_direct && file.direct_align > 0) {
-            readv_span_direct(file.direct, file.direct_align, offset, iov, niov);
+        const int mode = win_direct_env();
+        if (file.direct_align > 0 && (mode > 0 || (mode < 0 && !window_mode))) {
+            read_span_direct(file.direct, file.direct_align, offset, dst, size);
             return;
         }
 #else
-        GGML_UNUSED(want_direct);
+        GGML_UNUSED(window_mode);
 #endif
         size_t done = 0;
-        while (done < total) {
-            struct iovec cur[8];
-            int cn = 0;
-            size_t skip = done;
-            for (int i = 0; i < niov; ++i) {
-                if (skip >= iov[i].iov_len) {
-                    skip -= iov[i].iov_len;
-                    continue;
-                }
-                cur[cn].iov_base = (uint8_t *) iov[i].iov_base + skip;
-                cur[cn].iov_len  = iov[i].iov_len - skip;
-                skip = 0;
-                cn++;
-            }
-            int64_t result = 0;
+        while (done < size) {
 #ifdef _WIN32
-            // OVERLAPPED ReadFile with an explicit offset on a FILE_FLAG_OVERLAPPED handle:
-            // concurrent reader threads can have multiple reads in flight without a shared
-            // file pointer (replaces the old _lseeki64 + _read under a global mutex).
-            result = (int64_t) win_read_at(file.buffered, (uint64_t) (offset + done), cur[0].iov_base, cur[0].iov_len, offset + done);
+            const size_t result = win_read_at(file.buffered, offset + done, dst + done, size - done, offset + done);
 #else
-            result = preadv(file.handle, cur, cn, (off_t) (offset + done));
-#endif
+            const ssize_t result = pread(file.handle, dst + done, size - done, (off_t) (offset + done));
             if (result < 0 && errno == EINTR) {
                 continue;
             }
+#endif
             if (result <= 0) {
-                throw std::runtime_error(format(
-                    "failed to read MoE experts at offset %zu", offset + done));
+                throw std::runtime_error(format("failed to read MoE experts at offset %zu", offset + done));
             }
             done += (size_t) result;
         }
     }
 
-    // Read the packed gate|up|down span of one expert with a single preadv, writing each family
-    // straight into its own slot. One syscall, one write per byte: no staging buffer and no
-    // second copy into the device buffer.
-    int64_t read_expert_directv(const layer_state & state, int32_t expert, int32_t slot, bool window_mode = false) {
-        struct iovec iov[8];
-        const int n = (int) state.bindings.size();
-        if (n <= 0 || n > 8) {
-            throw std::runtime_error("invalid MoE packed family count for preadv");
-        }
-        size_t nbytes = 0;
-        for (int i = 0; i < n; ++i) {
-            const binding & b = state.bindings[i];
+    // A slot is ready only when all its projections have been read.
+    int64_t read_expert(const layer_state & state, int32_t expert, int32_t slot, bool window_mode = false) {
+        int64_t dt = 0;
+        for (const auto & b : state.bindings) {
+            const size_t bytes = b.weight->nb[2];
             const auto * dst = window_mode ? b.window : b.prefill;
-            iov[i].iov_base = (uint8_t *) dst->data + (size_t) slot * b.entry->bytes_per_expert;
-            iov[i].iov_len  = b.entry->bytes_per_expert;
-            nbytes += b.entry->bytes_per_expert;
+            const auto file = fd_for(b.path);
+            const int64_t t0 = now_ns();
+            read_span(file, b.offset + (size_t) expert * bytes, (uint8_t *) dst->data + (size_t) slot * bytes, bytes, window_mode);
+            dt += now_ns() - t0;
         }
-        const moe_file fd = fd_for(state.pack_path);
-        const size_t offset = state.pack_base + (size_t) expert * state.pack_bytes;
-
-        const int64_t t0 = now_ns();
-#ifdef _WIN32
-        // auto: prefill streams through direct I/O, decode reads through the page cache
-        const int dirmode = win_direct_env();
-        const bool want_direct = dirmode != 0 && (dirmode > 0 || !window_mode);
-#else
-        const bool want_direct = false;
-#endif
-        readv_span(fd, offset, iov, n, want_direct);
-        const int64_t dt = now_ns() - t0;
         stats.pread_ns.fetch_add(dt, std::memory_order_relaxed);
-        stats.n_bytes.fetch_add(nbytes, std::memory_order_relaxed);
+        stats.n_bytes.fetch_add(state.expert_bytes, std::memory_order_relaxed);
         stats.n_miss.fetch_add(1, std::memory_order_relaxed);
         return dt;
     }
@@ -1689,16 +1592,16 @@ public:
 
     size_t copy_slot(const layer_state & st, int32_t dst_slot, int32_t src_slot, bool to_window) const {
         for (const auto & b : st.bindings) {
-            const size_t nb = b.entry->bytes_per_expert;
+            const size_t nb = b.weight->nb[2];
             auto * dst = to_window ? b.window : b.prefill;
             auto * src = to_window ? b.prefill : b.window;
             std::memcpy((uint8_t *) dst->data + (size_t) dst_slot * nb,
                         (const uint8_t *) src->data + (size_t) src_slot * nb, nb);
         }
-        return st.pack_bytes;
+        return st.expert_bytes;
     }
 
-    install_timing install_packed_wave(layer_state & state, std::vector<pending_install> & pending,
+    install_timing install_wave(layer_state & state, std::vector<pending_install> & pending,
                                        int readers, bool window_mode, const std::atomic<bool> * stop = nullptr) {
         install_timing t;
         const int n = (int) pending.size();
@@ -1719,9 +1622,9 @@ public:
                 t.n = 1;
                 t.n_win = 1;
             } else {
-                t.pread_sum_ns = read_expert_directv(state, item.expert, item.slot, window_mode);
+                t.pread_sum_ns = read_expert(state, item.expert, item.slot, window_mode);
                 t.n = 1;
-                t.bytes = state.pack_bytes;
+                t.bytes = state.expert_bytes;
             }
             t.wall_ns = now_ns() - wall0;
             return t;
@@ -1740,7 +1643,7 @@ public:
                     win_bytes[(size_t) i] = copy_slot(state, item.slot, item.window_slot, false);
                     win_dts[(size_t) i] = now_ns() - tw0;
                 } else {
-                    dts[(size_t) i] = read_expert_directv(state, item.expert, item.slot, window_mode);
+                    dts[(size_t) i] = read_expert(state, item.expert, item.slot, window_mode);
                 }
             } catch (const std::exception & e) {
                 errs[(size_t) i] = e.what();
@@ -1789,7 +1692,7 @@ public:
                 t.wincopy_sum_ns += win_dts[i];
                 t.wincopy_bytes += win_bytes[i];
             }
-            t.bytes = (size_t) t.n * state.pack_bytes;
+            t.bytes = (size_t) t.n * state.expert_bytes;
             return t;
         }
 
@@ -1810,7 +1713,7 @@ public:
             }
         }
         t.n = n;
-        t.bytes = (size_t) (n - t.n_win) * state.pack_bytes;
+        t.bytes = (size_t) (n - t.n_win) * state.expert_bytes;
         return t;
     }
 
@@ -1838,12 +1741,12 @@ public:
         if (n <= kLesIoChunk) {
             // common decode/prefill case: the whole pending list fits in one wave, pass it
             // straight through instead of copying it into a temporary vector every layer
-            return install_packed_wave(state, pending, les_io_threads(), window_mode);
+            return install_wave(state, pending, les_io_threads(), window_mode);
         }
         for (int offset = 0; offset < n; offset += kLesIoChunk) {
             const int n_wave = std::min(kLesIoChunk, n - offset);
             std::vector<pending_install> wave(pending.begin() + offset, pending.begin() + offset + n_wave);
-            const install_timing t = install_packed_wave(state, wave, les_io_threads(), window_mode);
+            const install_timing t = install_wave(state, wave, les_io_threads(), window_mode);
             total.n += t.n;
             total.n_win += t.n_win;
             total.n_th = std::max(total.n_th, t.n_th);
@@ -1991,7 +1894,7 @@ public:
         prefill_reads = std::async(std::launch::async, [this, layer]() {
             // keep likely hits early, with sequential file offsets within each band
             order_prefill_reads(prefill_batch, 16);
-            install_packed_wave(layers[(size_t) layer], prefill_batch, moe_prefill_prefetch_concurrency(),
+            install_wave(layers[(size_t) layer], prefill_batch, moe_prefill_prefetch_concurrency(),
                                 false, &stop_prefill);
         });
         prefill_target = layer;
@@ -2141,13 +2044,13 @@ public:
         const uint64_t idx = cur.n_tokens <= 1 ? n_decode_step : n_prefill_ubatch;
         if (should_log_ubatch(cur.n_tokens, idx)) {
             const double uniq = (double) cur.unique_sum / (double) cur.n_layers;
-            moe_log("%s #%llu tok=%d layers=%d unique/l=%.0f miss=%d hit=%d win=%d pack=%d/%d nth=%d "
+            moe_log("%s #%llu tok=%d layers=%d unique/l=%.0f miss=%d hit=%d win=%d nth=%d "
                     "pread_wall=%.1fms pread_sum=%.1fms bytes=%.1fMiB pmgmt=%.2fms",
                     cur.n_tokens <= 1 ? "decode" : "prefill",
                     (unsigned long long) idx,
                     cur.n_tokens, cur.n_layers, uniq, cur.miss_sum,
                     cur.unique_sum - cur.miss_sum, cur.win_sum,
-                    n_enabled, n_enabled, cur.n_th,
+                    cur.n_th,
                     cur.wall_ns / 1e6, cur.pread_sum_ns / 1e6,
                     cur.bytes / (1024.0 * 1024.0),
                     process_ns.load(std::memory_order_relaxed) / 1e6);

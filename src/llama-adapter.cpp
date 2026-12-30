@@ -330,8 +330,7 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         }
 
         // device buft and device ctx
-        ggml_backend_buffer_type_t buft = nullptr;
-        const auto * model_tensor = model.get_tensor_meta(name.c_str(), buft);
+        const auto * model_tensor = model.get_tensor(name.c_str());
         if (!model_tensor) {
             throw std::runtime_error("LoRA tensor '" + name + "' does not exist in base model (hint: maybe wrong base model?)");
         }
@@ -340,6 +339,8 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         if (model.hdmd.inverse_blocks.count(name)) {
             throw std::runtime_error("LoRA tensor '" + name + "' targets a prism.hadamard latent lookup table, which is not supported");
         }
+
+        auto * buft = ggml_backend_buffer_get_type(model_tensor->buffer);
 
         // do not load loras to extra buffer types (i.e. bufts for repacking) -> use the CPU in that case
         for (auto & ex : buft_extra) {

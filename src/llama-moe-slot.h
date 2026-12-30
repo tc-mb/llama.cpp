@@ -4,11 +4,11 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 struct llama_model;
 struct llama_model_params;
-struct llama_moe_experts_entry;
 
 // Resolved once per context, before allocating the banks. Layer widths exclude prefetch slots.
 struct llama_moe_slot_config {
@@ -24,16 +24,15 @@ struct llama_moe_slot_config {
 
 // LES (Lookahead Expert Scheduling) MoE slot runtime.
 //
-// Streams routed expert weights from the packed expert region of an LES model file into
-// host-addressable MoE expert slot tensors. One preadv reads the contiguous gate|up|down
-// bytes of an expert directly into the slot tensors, with no staging copy.
+// Read each routed projection from its GGUF shard into the selected slot.
 class llama_moe_slot_runtime {
 public:
     struct binding {
         const ggml_tensor * weight;
         ggml_tensor * prefill;
         ggml_tensor * window;
-        const llama_moe_experts_entry * entry;
+        std::string path;
+        size_t offset;
     };
 
     // The cache owns the tensors and the host slot map. Only the installer updates the map.

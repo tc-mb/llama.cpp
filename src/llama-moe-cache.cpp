@@ -6,7 +6,6 @@
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
-#include "llama-moe-experts.h"
 #include "llama-moe-slot.h"
 #include "ggml-alloc.h"
 
@@ -3366,7 +3365,7 @@ struct llama_moe_cache::impl {
 
     void warmup() {
         if (installer) {
-            return; // packed weights are installed on demand
+            return; // slot weights are installed on demand
         }
         if (warmup_done) {
             return;
@@ -3459,6 +3458,7 @@ static ggml_backend_buffer_type_t slot_buffer_type(ggml_backend_dev_t dev) {
 
 void llama_moe_cache::impl::init_windows(const llama_model & model, const std::vector<ggml_backend_t> & backends, bool no_alloc) {
     const auto config = model.moe_slot_config();
+    const auto mappings = model.get_mappings();
     const int32_t n_slots = config.bank_size;
     const int32_t width   = config.decode_window;
     const auto & widths   = config.layer_windows;
@@ -3495,6 +3495,10 @@ void llama_moe_cache::impl::init_windows(const llama_model & model, const std::v
             auto * w = model.layers[il].*proj;
             if (!w) {
                 continue;
+            }
+            if (w->ne[2] != model.hparams.n_expert || w->ne[3] != 1 || !ggml_is_contiguous(w) ||
+                    model.w_scales.get(w) || model.w_scales.get_input(w)) {
+                throw std::runtime_error(format("unsupported MoE slot tensor '%s'", w->name));
             }
             const auto dev = model.dev_layer(il);
             auto d = std::find_if(devices.begin(), devices.end(), [&](const device & item) {
@@ -3543,10 +3547,6 @@ void llama_moe_cache::impl::init_windows(const llama_model & model, const std::v
             int32_t first = n_slots;
             for (int32_t il : g.layers) {
                 const auto * w = model.layers[il].*proj;
-                const auto * entry = model.moe_experts_entry(w->name);
-                if (!entry || w->nb[2] != entry->bytes_per_expert || w->ne[2] != model.hparams.n_expert) {
-                    throw std::runtime_error(format("invalid expert layout for '%s'", w->name));
-                }
                 auto * prefill = view_bank(ctx, bank, 0, n_slots);
                 ggml_set_name(prefill, w->name);
                 ggml_tensor * window = nullptr;
@@ -3556,7 +3556,23 @@ void llama_moe_cache::impl::init_windows(const llama_model & model, const std::v
                     ggml_set_name(window, w->name);
                     first += count;
                 }
-                windows[il].bindings.push_back({ w, prefill, window, entry });
+                // Resolve the GGUF shard once per projection. The installer reads directly into the bank.
+                llama_moe_slot_runtime::binding b { w, prefill, window, {}, 0 };
+                if (!no_alloc) {
+                    const auto addr = (uintptr_t) w->data;
+                    for (const auto & m : mappings) {
+                        const auto base = (uintptr_t) m.addr;
+                        if (w->data && m.addr && addr >= base && addr - base < m.size && ggml_nbytes(w) <= m.size - (addr - base)) {
+                            b.path = m.path;
+                            b.offset = addr - base;
+                            break;
+                        }
+                    }
+                    if (b.path.empty()) {
+                        throw std::runtime_error(format("no mapped GGUF source for MoE tensor '%s'", w->name));
+                    }
+                }
+                windows[il].bindings.push_back(std::move(b));
                 ++n_views;
             }
             GGML_ASSERT(first == g.n_slots);

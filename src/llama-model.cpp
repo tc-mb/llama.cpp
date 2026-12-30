@@ -5,8 +5,6 @@
 #include "llama-hparams.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
-#include "llama-moe-cache.h"
-#include "llama-moe-experts.h"
 #include "llama-moe-slot.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
@@ -38,7 +36,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
@@ -1521,9 +1518,6 @@ struct llama_model::impl {
     bool has_tensor_overrides;
 
     std::vector<float> tensor_split_owned;
-
-    std::unique_ptr<llama_moe_experts> moe_experts;
-    ggml_context_ptr moe_meta; // shapes only, each context owns its writable expert banks
 };
 
 bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
@@ -1842,8 +1836,16 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // per-arch hparams
     load_arch_hparams(ml);
 
-    if (!moe_slot_bank_enabled()) {
-        pimpl->moe_experts = llama_moe_experts::load(ml, hparams, arch, params.moe_slot_bank);
+    if (moe_slot_bank_enabled()) {
+        if (arch != LLM_ARCH_MINICPM5_MOE && arch != LLM_ARCH_QWEN35MOE) {
+            throw std::runtime_error("moe_slot_bank requires minicpm5_moe or qwen35moe");
+        }
+        if (!llama_mmap::SUPPORTED || ml.files.empty()) {
+            throw std::runtime_error("moe_slot_bank requires a memory-mappable GGUF file");
+        }
+        if (params.moe_slot_bank < (int32_t) hparams.n_expert_used()) {
+            throw std::runtime_error("moe_slot_bank must be at least expert_used_count");
+        }
     }
 
     pimpl->n_bytes = ml.n_bytes;
@@ -2026,7 +2028,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         layers.resize(hparams.n_layer_all);
 
         if (moe_slot_bank_enabled()) {
-            pimpl->moe_meta = llama_moe_cache::init_ctx(4*layers.size());
+            // Keep routed weights in the GGUF mapping, even for tensors below the automatic lazy threshold.
+            ml.lazy.mode = LLAMA_LAZY_MODE_ON;
         }
         load_arch_tensors(ml);
 
@@ -2082,8 +2085,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_dev_memory(cpu_dev, &free, &total);
         prefetch = !has_host_exps && (total == 0 || ml.n_bytes - ml.lazy.n_bytes() <= total);
     }
-    ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr,
-            pimpl->moe_experts ? pimpl->moe_experts->region_begin() : (size_t) -1);
+    ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -2578,26 +2580,14 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
     }
-    if (pimpl->moe_meta && !(flags & TENSOR_SKIP) && tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
+    if (moe_slot_bank_enabled() && tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
             (tn.tensor == LLM_TENSOR_FFN_GATE_UP_EXPS || tn.tensor == LLM_TENSOR_FFN_GATE_EXPS ||
              tn.tensor == LLM_TENSOR_FFN_UP_EXPS || tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS)) {
-        return pimpl->moe_experts->create_logical(ml, pimpl->moe_meta.get(), tn.str(), ne, flags & TENSOR_NOT_REQUIRED);
+        flags |= TENSOR_READ_LAZY;
     }
-
-    // LES packed expert layout: a routed expert family is a view into the layer's carrier
-    // tensor instead of a tensor of its own in the file
-    auto create_weight = [&](const LLM_TN_IMPL & tn_, const std::initializer_list<int64_t> & ne_, int flags_) -> ggml_tensor * {
-        if (pimpl->moe_experts && params.moe_slot_bank <= 0) {
-            if (const auto * entry = pimpl->moe_experts->find(tn_.str().c_str())) {
-                auto [ctx, carrier] = ml.create_packed_carrier(hparams, buft_list_layer, entry->packed_tensor_name, entry->type, ne_);
-                return llama_moe_experts::create_packed_view(ctx, carrier, *entry, ne_);
-            }
-        }
-        return ml.create_tensor(
-            hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
-            tn_, ne_, flags_);
-    };
-    ggml_tensor * t = create_weight(tn, ne, flags);
+    ggml_tensor * t = ml.create_tensor(
+        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+        tn, ne, flags);
 
     if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
         return t;
@@ -2629,7 +2619,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
             }
             ne = gguf_get_tensor_ne(ml.metadata, tid);
         }
-        ggml_tensor * s = create_weight(tn_s, {ne[0], ne[1], ne[2], ne[3]}, scale_flags);
+        ggml_tensor * s = ml.create_tensor(
+            hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+            tn_s, {ne[0], ne[1], ne[2], ne[3]}, scale_flags);
         if (t != nullptr && s != nullptr) {
             if (s->type != GGML_TYPE_F32) {
                 throw std::runtime_error(format("scale tensor %s must be F32", s->name));
@@ -3032,20 +3024,6 @@ const ggml_tensor * llama_model::get_tensor(const char * name) const {
     }
 
     return it->second;
-}
-
-const ggml_tensor * llama_model::get_tensor_meta(const char * name, ggml_backend_buffer_type_t & buft) const {
-    if (const auto * w = get_tensor(name)) {
-        buft = ggml_backend_buffer_get_type(w->buffer);
-        return w;
-    }
-    if (pimpl->moe_meta) {
-        if (const auto * entry = moe_experts_entry(name)) {
-            buft = ggml_backend_dev_buffer_type(dev_layer(entry->layer));
-            return ggml_get_tensor(pimpl->moe_meta.get(), name);
-        }
-    }
-    return nullptr;
 }
 
 llama_rope_params llama_model::get_rope_params(const llama_cparams & cparams, int il) const {
@@ -3877,26 +3855,21 @@ void llama_model_set_attn_rot(struct llama_model * model, bool value) {
 //
 
 bool llama_model::moe_slot_bank_enabled() const {
-    return params.moe_slot_bank > 0 && pimpl->moe_experts != nullptr;
+    return params.moe_slot_bank > 0;
 }
 
 int32_t llama_model::moe_slot_bank_size() const {
     return moe_slot_bank_enabled() ? params.moe_slot_bank : 0;
 }
 
-int32_t llama_model::moe_experts_layer_count() const {
-    return moe_slot_bank_enabled() ? pimpl->moe_experts->layer_count() : 0;
-}
-
-const llama_moe_experts_entry * llama_model::moe_experts_entry(const char * tensor_name) const {
-    if (!moe_slot_bank_enabled() || !tensor_name) {
-        return nullptr;
-    }
-    return pimpl->moe_experts->find(tensor_name);
-}
-
 llama_moe_slot_config llama_model::moe_slot_config() const {
-    return llama_moe_slot_config::resolve(params, moe_experts_layer_count(), hparams.n_expert, hparams.n_expert_used());
+    const auto routed = std::count_if(layers.begin(), layers.end(), [](const llama_layer & l) {
+        return l.ffn_down_exps != nullptr;
+    });
+    if (routed == 0 || params.moe_slot_bank > 32*routed) {
+        throw std::runtime_error("invalid MoE slot bank size for the number of routed layers");
+    }
+    return llama_moe_slot_config::resolve(params, (int32_t) routed, hparams.n_expert, hparams.n_expert_used());
 }
 
 llama_model_base::llama_model_base(const struct llama_model_params & params) : llama_model(params), model(this), tn(model->arch),
