@@ -32,6 +32,8 @@ ORDERS = ((0, 1, 3, 2), (1, 2, 0, 3), (2, 3, 1, 0), (3, 0, 2, 1))
 ENTRY = plan(4096)
 LES_PAIR = {'les': '4cc9c1bd8125bb0f06145f22c7698a79f9173738', 'les-fixed': 'a14a9894a0549af7ef5166117469aea1fe448689'}
 MERGED = '67e516c0c3ebb7c94574e68324871aeeff6ac8a2'
+P0 = '204e9e10e0c884dd0598f60fd708b37dde1d95ed'
+P0_BINARIES = '9a9cfd3be689b77b9922bbc441c8559e23316f9f5238706a71cefce405e36aa3'
 UPDATE = {'les': LES_PAIR['les-fixed'], 'les-updated': MERGED, 'official-updated': MERGED}
 
 
@@ -205,7 +207,7 @@ def launch(args, folder, case, r, label, initial):
         result.update(f_nocache=meta['f_nocache'], label=label)
     if args.cache_test or (args.les_update and not les):
         check(result['mc_slots'] == 2252, 'unexpected slot count')
-    result.update(case=case, arm=arm, round=r, budget=4096, limit=8192, diagnostic=bool(args.coverage or mode=='buffered'))
+    result.update(case=case, arm=arm, round=r, budget=4096, limit=8192, diagnostic=bool(args.coverage or mode=='buffered' or args.p0_control))
     dump(folder/(label+'.json'), result)
     print(now(), folder.name, label, 'pp=%.2f tg=%.2f peak=%.1f rss=%.1f allocated=%.2f' %
           tuple(result[k] for k in ('pp','tg','peak','rss','mib')), flush=True)
@@ -214,7 +216,10 @@ def launch(args, folder, case, r, label, initial):
 
 def run(args):
     todo = [('t8', 0, ('combined',))] if args.coverage else list(blocks())
-    if args.cache_test:
+    if args.p0_control:
+        # Match the long_4k order in update_blocks, including the warmup.
+        todo = [('long_4k', r, ('les-a', 'les-b') if r % 2 else ('les-b', 'les-a')) for r in range(7)]
+    elif args.cache_test:
         todo = list(cache_blocks(args.buffered))
     elif args.les_update:
         todo = list(update_blocks(6 if args.refactor else 3))
@@ -257,6 +262,7 @@ def main():
     p.add_argument('--coverage', type=Path)
     p.add_argument('--openmp', action='store_true')
     group = p.add_mutually_exclusive_group()
+    group.add_argument('--p0-control', action='store_true', help='run six balanced 4K pairs on the same archived P0 executable')
     group.add_argument('--cache-test', action='store_true', help='compare official readers against mmap')
     group.add_argument('--les-cache-test', action='store_true', help='compare both LES file cache policies')
     group.add_argument('--les-fix', type=Path, help='compare the original and fixed LES builds with F_NOCACHE=1')
@@ -268,6 +274,9 @@ def main():
     args = p.parse_args()
     check(not args.buffered or args.cache_test, 'buffered requires cache-test')
     args.pair = UPDATE if args.les_update else LES_PAIR if args.les_fix else None
+    if args.p0_control:
+        check(args.start == 0, 'run the complete P0 control including warmup')
+        args.pair = {'les-a': P0, 'les-b': P0}
     check(not args.refactor_base or args.refactor, '--refactor-base requires --refactor')
     if args.refactor:
         base = args.refactor_base or MERGED
@@ -299,7 +308,7 @@ def main():
         if args.les_cache_test or args.pair:
             arms = ('les',)
         builds = [(args.build, arm) for arm in arms]
-        if args.pair:
+        if args.pair and not args.p0_control:
             candidate = args.les_update or args.les_fix
             check((candidate/'exit-code').read_text().strip() == '0', 'incomplete candidate build')
             builds.append((candidate, 'les'))
@@ -315,8 +324,15 @@ def main():
             expected, ref = REVISIONS[arm], 'HEAD'
             if args.pair:
                 repo = ROOT/'les-stable23-1229'
-                ref = 'HEAD' if root == candidate else 'HEAD^1'
-                expected = args.pair['les'] if root == args.build else args.pair['les-updated' if args.les_update else 'les-fixed']
+                if args.p0_control:
+                    expected = ref = P0
+                    check(sha(d/'binaries.sha256') == P0_BINARIES, 'different P0 binaries')
+                    check(read('git','-C',str(repo),'rev-parse',P0+'^') == MERGED, 'wrong P0 parent')
+                    check((d/'tree').read_text().strip() == read('git','-C',str(repo),'rev-parse',P0+'^{tree}'), 'wrong P0 tree')
+                    check(read('git','-C',str(repo),'rev-parse',MERGED+'^2') == '2342220a621866a309498e003a894d5083ec8909', 'wrong upstream')
+                else:
+                    ref = 'HEAD' if root == candidate else 'HEAD^1'
+                    expected = args.pair['les'] if root == args.build else args.pair['les-updated' if args.les_update else 'les-fixed']
                 if args.les_update:
                     if args.refactor:
                         ref = 'HEAD' if root == candidate else args.pair['les']
@@ -360,11 +376,13 @@ def main():
             check(('-fcoverage-mapping' in commands) == (root == args.coverage), 'profile mix-up')
         subprocess.run(['/usr/bin/cc','-O2','-Wall','-Wextra','-Werror',str(SUPPORT/'cache-pages.c'),
                         '-o',str(args.helper)], env=bench.CLEAN, check=True)
+        paired_cases = ('long_4k',) if args.p0_control else ('t8', 'long_4k')
         dump(args.output/'metadata.json', dict(start=args.start, build=str(args.build), manifest=MANIFEST,
              harness=read('git','rev-parse','HEAD'), revisions=args.pair or {a: REVISIONS[a] for a in arms},
              updated_build=str(args.les_update or ''),
              fixed_build=str(args.les_fix or ''), files=args.files,
-             cases={k: CASES[k] for k in ('t8', 'long_4k')} if cache_test else CASES,
+             cases={k: CASES[k] for k in paired_cases} if cache_test else CASES,
+             p0_control=args.p0_control,
              cache_test=args.cache_test, les_cache_test=args.les_cache_test, buffered=str(args.buffered or ''),
              budget=ENTRY, support=OLD, os=read('sw_vers','-productVersion'), coverage=str(args.coverage or ''),
              cache_probe=sha(args.helper), openmp=args.openmp, time=now()))
