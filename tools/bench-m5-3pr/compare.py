@@ -109,7 +109,7 @@ def check_suite(log, result, suite, case):
             check({'2', '3', '4', '8'} <= set(batches), 'missing 4K prefill counters')
 
 
-def validate(log, arm, case, openmp, mmap=False, les_cached=False):
+def validate(log, arm, case, openmp, mmap=False, les_cached=False, standard_les=False):
     check(('OPENMP = 1' in log) == openmp, 'unexpected OpenMP runtime setting')
     check(('libomp.dylib' in log) == openmp, 'unexpected OpenMP library')
     if openmp:
@@ -123,11 +123,11 @@ def validate(log, arm, case, openmp, mmap=False, les_cached=False):
     result = dict(pp=pp, tg=tg, tokens=CASES[case], steps=127, prefill_ms=float(times[0][0]),
                   decode_ms=float(times[1][0]),
                   load_ms=float(re.search(r'common_perf_print:\s+load time\s*=\s*([\d.]+) ms', log)[1]))
-    result.update(validate_cache(log, arm, mmap, les_cached))
+    result.update(validate_cache(log, arm, mmap, les_cached, standard_les))
     return result
 
 
-def validate_cache(log, arm, mmap=False, les_cached=False):
+def validate_cache(log, arm, mmap=False, les_cached=False, standard_les=False):
     les = arm.startswith('les')
     result = {}
     check(not re.search(r'fall(?:ing )?back to shared bank|F_NOCACHE .*failed|failed to set F_NOCACHE|out of memory|'
@@ -164,7 +164,12 @@ def validate_cache(log, arm, mmap=False, les_cached=False):
         prefix = ' '.join(f'{i}:{w+8}' for i, w in enumerate(ENTRY['widths'][:6]))
         policy = 'page cache' if les_cached else 'bypass (F_NOCACHE=1)'
         check(set(re.findall(r'experts page cache policy: ([^\n]+)', log)) == {policy}, 'LES file cache policy')
-        for marker in ('pack_layers=40/40 bank=256', 'preadv=on',
+        if standard_les:
+            check('pack_layers=' not in log and 'init gguf_layers=40 bank=256' in log, 'standard GGUF slot path')
+            check('lazy read enabled' in log, 'missing lazy expert mapping')
+        else:
+            check('pack_layers=40/40 bank=256' in log and 'preadv=on' in log, 'packed slot path')
+        for marker in (
                        '40 layers bound decode tensors', 'on cache=39 + prefetch=8 slots/layer (unified LRU)',
                        'prefill-resident: on up to 32 ', 'lookahead-prefetch: on depth=8 read=8 window=on',
                        'layer widths on)', 'per-layer widths on', '(first MoE layers ' + prefix + ' '):
@@ -217,7 +222,7 @@ def trace_drive(folder, label):
         check(len(samples) >= 3 and samples[-1]['ticks'] > samples[0]['ticks'], 'missing SSD samples')
 
 
-def launch(args, folder, case, r, label, initial):
+def launch(args, folder, case, r, label, initial, standard_les=False):
     arm, _, mode = label.partition('-')
     mmap = mode == 'mmap'
     root = args.buffered if mode == 'buffered' else (args.coverage or args.build)
@@ -229,7 +234,7 @@ def launch(args, folder, case, r, label, initial):
     entry = ENTRY
     bin_dir = root/('les' if args.les_update else arm)/'build/bin'
     exe = bin_dir/'llama-completion'
-    model = args.models/(bench.PACKED if les else bench.ORIGINAL)
+    model = args.models/(bench.PACKED if les and not standard_les else bench.ORIGINAL)
     prompt = args.inputs/(case+'.txt')
     target = args.manifest['expected'][case]
     check(sha(prompt) == args.manifest['input'][prompt.name], 'prompt changed')
@@ -274,7 +279,7 @@ def launch(args, folder, case, r, label, initial):
     result['involuntary'] = int(re.search(r'(\d+)\s+involuntary context switches', perf)[1])
     result['voluntary'] = int(re.search(r'(\d+)\s+voluntary context switches', perf)[1])
     result['user_s'], result['sys_s'] = map(float, re.search(r'([\d.]+) user\s+([\d.]+) sys', perf).groups())
-    result.update(validate(log, arm, case, args.openmp, mmap, mode == 'cached'))
+    result.update(validate(log, arm, case, args.openmp, mmap, mode == 'cached', standard_les))
     if args.cache_test or args.les_cache_test or args.pair:
         result.update(f_nocache=meta['f_nocache'], label=label)
     if args.cache_test or (args.les_update and not les):

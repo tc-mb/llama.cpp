@@ -48,7 +48,7 @@ def pairs(rounds):
             yield case, r, PAIR[::-1] if (i+r)%2 else PAIR
 
 
-def validate(log, arm, case):
+def validate(log, arm, case, standard_les=False):
     for marker in ('MTL0 (Apple M5)', 'offloaded 41/41', 'n_threads = 4',
                    str(Path.home()/'.local/libomp/lib/libomp.dylib'), 'has vision encoder',
                    'using MTL0 backend', 'chat template example:'):
@@ -68,7 +68,7 @@ def validate(log, arm, case):
     (p,n),(d,k)=times
     p,d,n,k=float(p),float(d),int(n),int(k)
     check(n>CASES[case][2] and n+128<4096 and k in (127,128), 'unexpected P/D counts')
-    result=validate_cache(log,arm)
+    result=validate_cache(log,arm,standard_les=standard_les)
     result.update(tokens=n, steps=k, pp=n*1000/p, tg=k*1000/d, prefill_ms=p, decode_ms=d,
                   image_tokens=CASES[case][2], encode_ms=int(enc[0]), image_batches_ms=sum(map(int,img_ms)),
                   image_batch_ms=list(map(int,img_ms)),
@@ -76,11 +76,11 @@ def validate(log, arm, case):
     return result
 
 
-def launch(args,folder,case,r,arm,initial):
+def launch(args,folder,case,r,arm,initial,standard_les=False):
     root=args.build/arm/'build/bin'
     exe=root/'llama-mtmd-cli'
     img,txt,_=CASES[case]
-    model=args.models/(bench.PACKED if arm in PAIR else bench.ORIGINAL)
+    model=args.models/(bench.PACKED if arm in PAIR and not standard_les else bench.ORIGINAL)
     for f in [img,txt]:
         check(sha(ASSETS/f)==args.assets[f], 'changed input')
     proj=ASSETS/PROJECTOR
@@ -126,7 +126,7 @@ def launch(args,folder,case,r,arm,initial):
     log=(folder/(arm+'.log')).read_text(errors='replace')
     for f in ('llama-mtmd-cli','libllama.','libggml-metal.','libggml-cpu.','libmtmd.'):
         check(str(root/f) in log, 'unexpected binary '+f)
-    record.update(validate(log,arm,case))
+    record.update(validate(log,arm,case,standard_les))
     perf=(folder/(arm+'.time')).read_text()
     if args.refactor:
         check(record['published']>=record['pf_used']>0 and record['les_read_mib']>0, 'LES activity')
