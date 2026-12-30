@@ -28,7 +28,7 @@ def main():
     args.helper = args.output/'cache-pages'
     args.calibrations = 0
     args.openmp = args.suite = True
-    args.buffered = args.coverage = args.trace_4k = args.cache_test = args.les_cache_test = False
+    args.p0_control = args.buffered = args.coverage = args.trace_4k = args.cache_test = args.les_cache_test = False
     args.les_update = args.build
     args.refactor = args.revision
     args.pair = args.revisions = {'les': args.revision, 'official': args.revision}
