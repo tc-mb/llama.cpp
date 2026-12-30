@@ -31,6 +31,10 @@ static model_ptr load(const char * path, bool plan) {
     p.moe_decode_window = 12;
     p.moe_prefill_resident = 8;
     p.no_alloc = plan;
+    if (plan) {
+        // Match common_fit_measure: an allocation plan must not map the model.
+        p.load_mode = LLAMA_LOAD_MODE_NONE;
+    }
     model_ptr model(llama_model_load_from_file(path, p), llama_model_free);
     require(model != nullptr, "model load");
     return model;
