@@ -855,6 +855,7 @@ struct moe_cache_reader {
     size_t packed_fills = 0;
     size_t packed_warm = 0;
     size_t packed_projections = 0;
+    size_t packed_single_projections = 0;
 
 #ifdef __APPLE__
     struct packed_read {
@@ -3087,14 +3088,22 @@ struct llama_moe_cache::impl {
         const bool use_host_cache = !fills.empty() && prepare_host_cache(pil, g, fills);
         const group & gt = host_tier(g);
         const bool packed = llama_moe_packed_weight(l.experts.front());
-        if (packed) {
+        const bool whole_expert = packed && n_tokens != 1;
+        if (whole_expert) {
             bytes += reader->upload_packed(backend, l.experts, g.banks, fills, false);
         }
-        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+        for (size_t ip = 0; !whole_expert && ip < l.experts.size(); ++ip) {
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
             const size_t expert_size = w->nb[2];
             if (packed) {
+                // With few misses, let the I/O workers read projections of the same expert in parallel.
+                const size_t matrix = bank->nb[2];
+                for (const auto & fill : fills) {
+                    upload_model(backend, w, (size_t) fill.expert*expert_size, bank, (size_t) fill.slot*matrix, matrix, nullptr);
+                }
+                reader->packed_single_projections += fills.size();
+                bytes += fills.size()*matrix;
                 continue;
             }
             if (use_host_cache) {
@@ -3574,9 +3583,9 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
         }
         if (reader) {
-            if (reader->packed_warm || reader->packed_fills || reader->packed_projections) {
-                LLAMA_LOG_INFO("llama_moe_cache: packed preadv warm=%zu fills=%zu large_projection_ranges=%zu\n",
-                        reader->packed_warm, reader->packed_fills, reader->packed_projections);
+            if (reader->packed_warm || reader->packed_fills || reader->packed_projections || reader->packed_single_projections) {
+                LLAMA_LOG_INFO("llama_moe_cache: packed preadv warm=%zu fills=%zu large_projection_ranges=%zu single_token_projection_ranges=%zu\n",
+                        reader->packed_warm, reader->packed_fills, reader->packed_projections, reader->packed_single_projections);
             }
             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
         }
