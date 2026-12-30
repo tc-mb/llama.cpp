@@ -1272,10 +1272,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     // set below, before buft_for_tensor() runs
     bool is_lazy = false;
 
-    auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
-        return this->ctx_for_buft(hparams, buft, is_lazy);
-    };
-
     auto buft_for_tensor = [&](ggml_tensor * t_meta) -> ggml_backend_buffer_type_t {
         if (!t_meta) {
             if (flags & TENSOR_NOT_REQUIRED) {
@@ -1505,7 +1501,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
         GGML_ASSERT(buft != nullptr);
-        ggml_context * ctx = ctx_for_buft(buft);
+        ggml_context * ctx = ctx_for_buft(hparams, buft, is_lazy);
         ggml_tensor * ret = ggml_dup_tensor(ctx, &t_meta);
         ggml_set_name(ret, tn.str().c_str());
         return ret;
@@ -1543,7 +1539,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return nullptr;
     }
 
-    ggml_context * ctx = ctx_for_buft(buft);
+    ggml_context * ctx = ctx_for_buft(hparams, buft, is_lazy);
 
     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
     if (flags & TENSOR_DUPLICATED) {
@@ -1608,34 +1604,7 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
     }
 }
 
-const llama_model_loader::llama_moe_region * llama_model_loader::take_expert_region(const char * name) {
-    if (!name) {
-        return nullptr;
-    }
-    const auto it = weights_map.find(name);
-    if (it == weights_map.end()) {
-        return nullptr;
-    }
-
-    llama_moe_region region;
-    region.idx    = it->second.idx;
-    region.offs   = it->second.offs;
-    region.nbytes = ggml_nbytes(it->second.tensor);
-
-    weights_map.erase(it);
-    // it is in the file, but no architecture binds it; count it as created so that
-    // done_getting_tensors() sees the right tensor count
-    n_created++;
-
-    moe_region_begin = std::min(moe_region_begin, region.offs);
-    return &moe_regions.emplace(name, region).first->second;
-}
-
-size_t llama_model_loader::expert_region_offset() const {
-    return moe_region_begin;
-}
-
-ggml_tensor * llama_model_loader::create_packed_carrier(
+std::pair<ggml_context *, ggml_tensor *> llama_model_loader::create_packed_carrier(
         const llama_hparams & hparams, const buft_list_t * buft_list_layer, const std::string & name,
         ggml_type expert_type, const std::initializer_list<int64_t> & expert_ne) {
     ggml_tensor * meta = require_tensor_meta(name);
@@ -1687,22 +1656,17 @@ ggml_tensor * llama_model_loader::create_packed_carrier(
 
     ggml_context * ctx = ctx_for_buft(hparams, buft);
     if (ggml_tensor * existing = ggml_get_tensor(ctx, name.c_str())) {
-        return existing;
+        return { ctx, existing };
     }
     ggml_tensor * carrier = ggml_dup_tensor(ctx, meta);
     ggml_set_name(carrier, name.c_str());
-    packed_carrier_ctx[carrier] = ctx;
     n_created++;
-    return carrier;
+    return { ctx, carrier };
 }
 
 ggml_tensor * llama_model_loader::packed_expert_view(
-        ggml_tensor * carrier, const std::string & name, ggml_type type,
+        ggml_context * ctx, ggml_tensor * carrier, const std::string & name, ggml_type type,
         const std::initializer_list<int64_t> & ne, size_t offset_in_expert, size_t expert_stride) {
-    const auto it = packed_carrier_ctx.find(carrier);
-    if (it == packed_carrier_ctx.end()) {
-        throw std::runtime_error(format("'%s' is not an expert carrier", carrier ? ggml_get_name(carrier) : "(null)"));
-    }
     if (ne.size() != 3) {
         throw std::runtime_error(format("expert view '%s' must be 3-D", name.c_str()));
     }
@@ -1713,7 +1677,7 @@ ggml_tensor * llama_model_loader::packed_expert_view(
         throw std::runtime_error(format("expert view '%s' does not fit carrier '%s'", name.c_str(), ggml_get_name(carrier)));
     }
 
-    ggml_tensor * view = ggml_new_tensor_3d(it->second, type, ne0, ne1, ne2);
+    ggml_tensor * view = ggml_new_tensor_3d(ctx, type, ne0, ne1, ne2);
     ggml_set_name(view, name.c_str());
     view->nb[1]     = row;
     view->nb[2]     = expert_stride;

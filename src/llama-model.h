@@ -1074,10 +1074,6 @@ struct llama_model {
     ggml_backend_dev_t dev_layer(int il) const;
     ggml_backend_dev_t dev_output() const;
 
-    // LES packed expert layout: the entry of a routed tensor when the experts are
-    // mapped in place (no slot bank), nullptr otherwise
-    const llama_moe_experts_entry * moe_packed_entry(const char * tensor_name) const;
-
     // LES slot runtime: true when the model was loaded with --moe-slot-bank
     bool moe_slot_bank_enabled() const;
     int32_t moe_slot_bank_size() const;
@@ -1199,11 +1195,6 @@ struct llama_model_base : public llama_model {
 
     // convenience overload of create_tensor that doesn't require llama_model_loader
     ggml_tensor * create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
-
-    // LES packed expert layout: a strided view of one routed tensor family into the
-    // layer's mapped carrier tensor
-    ggml_tensor * create_packed_expert_view(llama_model_loader & ml, const LLM_TN_IMPL & tn,
-            const std::initializer_list<int64_t> & ne, const llama_moe_experts_entry & entry);
 
     // helper: try merged gate_up_exps first, fall back to separate gate and up
     void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,

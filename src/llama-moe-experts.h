@@ -13,7 +13,6 @@
 struct llama_moe_experts_entry {
     int32_t layer = -1;
     std::string tensor_name;
-    std::string tensor_family;
 
     // Name of the tensor that carries this layer's expert bytes
     // (`blk.N.moe_exps_packed.weight`).
@@ -25,7 +24,6 @@ struct llama_moe_experts_entry {
     std::string path;
     ggml_type type = GGML_TYPE_COUNT;
     size_t offset = 0;
-    size_t tensor_bytes = 0;
     size_t bytes_per_expert = 0;
     size_t expert_stride = 0;
     int32_t expert_count = 0;
@@ -59,9 +57,6 @@ public:
     // Bytes of one expert slot, summed over all routed layers.
     size_t bytes_per_slot_all_layers() const;
 
-    // Bytes of one expert slot, indexed by layer id (0 for non-routed layers).
-    const std::vector<size_t> & bytes_per_slot_per_layer() const;
-
 private:
     llama_moe_experts() = default;
 
@@ -69,6 +64,5 @@ private:
     int32_t n_expert_used = 0;
     int32_t n_layer = 0;
     size_t bytes_per_slot = 0;
-    std::vector<size_t> bytes_per_slot_layer;
     std::unordered_map<std::string, llama_moe_experts_entry> entries;
 };

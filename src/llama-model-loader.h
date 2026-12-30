@@ -15,6 +15,7 @@
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
 
 // lists of buffer types used for each layer
 using buft_list_t = std::vector<std::pair<ggml_backend_dev_t, ggml_backend_buffer_type_t>>;
@@ -133,20 +134,6 @@ struct llama_model_loader {
     llama_mmaps mappings;
 
     std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
-
-    // LES packed expert layout: a carrier tensor that holds the routed experts of one layer
-    struct llama_moe_region {
-        uint16_t idx;    // source file index
-        size_t   offs;   // tensor data offset in the original file
-        size_t   nbytes;
-    };
-    // carriers taken out of weights_map by take_expert_region()
-    std::map<std::string, llama_moe_region> moe_regions;
-    // offset of the first carrier, (size_t) -1 if none
-    size_t moe_region_begin = (size_t) -1;
-
-    // create_packed_carrier(): carrier tensor -> the context it was created in
-    std::map<const struct ggml_tensor *, struct ggml_context *> packed_carrier_ctx;
 
     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
     const llama_model_tensor_buft_override * tensor_buft_overrides;
@@ -270,19 +257,15 @@ struct llama_model_loader {
 
     void done_getting_tensors(bool partial = false) const;
 
-    // LES packed expert layout: take a carrier tensor out of weights_map, so that
-    // load_all_data() and the mapping range do not cover the expert region.
-    // Returns nullptr if no such tensor exists.
-    const llama_moe_region * take_expert_region(const char * name);
-
-    // offset of the expert region (the first carrier taken by take_expert_region()),
-    // (size_t) -1 if none
-    size_t expert_region_offset() const;
+    // Account for a weight handled outside the normal loading pass.
+    void consume_weight(const std::string & name) {
+        n_created += (int) weights_map.erase(name);
+    }
 
     // LES packed expert layout: create the tensor that carries the expert bytes of one
     // layer (`blk.N.moe_exps_packed.weight`). It stays in weights_map, so the load
     // places it where a standard expert tensor of `expert_type` / `expert_ne` would go.
-    struct ggml_tensor * create_packed_carrier(
+    std::pair<ggml_context *, ggml_tensor *> create_packed_carrier(
         const llama_hparams & hparams, const buft_list_t * buft_list_layer, const std::string & name,
         enum ggml_type expert_type, const std::initializer_list<int64_t> & expert_ne);
 
@@ -291,7 +274,7 @@ struct llama_model_loader {
     // `offset_in_expert`. Created in the carrier's context; it gets its data pointer from
     // the carrier when the carrier is allocated.
     struct ggml_tensor * packed_expert_view(
-        struct ggml_tensor * carrier, const std::string & name, enum ggml_type type,
+        ggml_context * ctx, ggml_tensor * carrier, const std::string & name, enum ggml_type type,
         const std::initializer_list<int64_t> & ne,
         size_t offset_in_expert, size_t expert_stride);
 

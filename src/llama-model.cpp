@@ -1890,13 +1890,15 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
                 ml.files.empty() ? std::string() : ml.files[0]->path());
 
         for (const auto & name : pimpl->moe_experts->region_names()) {
-            const auto * region = ml.take_expert_region(name.c_str());
+            const auto * region = ml.get_weight(name.c_str());
             if (!region) {
                 throw std::runtime_error(format(
                     "the expert layout references tensor '%s' but the model has no such tensor",
                     name.c_str()));
             }
             pimpl->moe_experts->bind_region(name, region->offs, ml.files.at(region->idx)->path());
+            pimpl->moe_packed_begin = std::min(pimpl->moe_packed_begin, region->offs);
+            ml.consume_weight(name);
         }
 
         if (pimpl->moe_experts->expert_count() != (int32_t) hparams.n_expert ||
@@ -1926,9 +1928,6 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
                 (bytes_one * (size_t) params.moe_slot_bank) / 1024.0 / 1024.0,
                 (bytes_all * (size_t) kMoeSlotBankRamBaseline) / 1024.0 / 1024.0);
 
-        // the carrier bytes are not loaded via weights_map: bound the load-time prefetch at
-        // the start of the expert region (see load_tensors)
-        pimpl->moe_packed_begin = ml.expert_region_offset();
     }
 
     // LES packed expert layout, mapped in place (no slot bank): every expert family is a
@@ -2717,8 +2716,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         }
         if (weight) {
             // The packed region supplies the bytes even if a separate weight is present.
-            ml.weights_map.erase(name);
-            ml.n_created++;
+            ml.consume_weight(name);
         }
         return ggml_set_name(t, name.c_str());
     }
@@ -2726,8 +2724,12 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
     // LES packed expert layout: a routed expert family is a view into the layer's carrier
     // tensor instead of a tensor of its own in the file
     auto create_weight = [&](const LLM_TN_IMPL & tn_, const std::initializer_list<int64_t> & ne_, int flags_) -> ggml_tensor * {
-        if (const auto * packed = moe_packed_entry(tn_.str().c_str())) {
-            return create_packed_expert_view(ml, tn_, ne_, *packed);
+        if (const auto * entry = pimpl->moe_packed ? pimpl->moe_packed->find(tn_.str().c_str()) : nullptr) {
+            auto [ctx, carrier] = ml.create_packed_carrier(hparams, buft_list_layer, entry->packed_tensor_name, entry->type, ne_);
+            if (ggml_nbytes(carrier) != entry->expert_stride * (size_t) entry->expert_count) {
+                throw std::runtime_error(format("expert carrier '%s' size does not match its layout", entry->packed_tensor_name.c_str()));
+            }
+            return ml.packed_expert_view(ctx, carrier, entry->tensor_name, entry->type, ne_, entry->offset_in_expert, entry->expert_stride);
         }
         return ml.create_tensor(
             hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
@@ -4012,10 +4014,6 @@ void llama_model_set_attn_rot(struct llama_model * model, bool value) {
 // llama_model_base
 //
 
-const llama_moe_experts_entry * llama_model::moe_packed_entry(const char * tensor_name) const {
-    return pimpl->moe_packed && tensor_name ? pimpl->moe_packed->find(tensor_name) : nullptr;
-}
-
 bool llama_model::moe_slot_bank_enabled() const {
     return pimpl->moe_experts != nullptr;
 }
@@ -4160,18 +4158,6 @@ int32_t llama_model::moe_prefetch_slots() const {
         return 0;
     }
     return k;
-}
-
-ggml_tensor * llama_model_base::create_packed_expert_view(llama_model_loader & ml, const LLM_TN_IMPL & tn,
-        const std::initializer_list<int64_t> & ne, const llama_moe_experts_entry & entry) {
-    const buft_list_t * buft_list_layer =
-        tn.bid == -1 ? nullptr :
-        (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
-    ggml_tensor * carrier = ml.create_packed_carrier(hparams, buft_list_layer, entry.packed_tensor_name, entry.type, ne);
-    if (ggml_nbytes(carrier) != entry.expert_stride * (size_t) entry.expert_count) {
-        throw std::runtime_error(format("expert carrier '%s' size does not match its layout", entry.packed_tensor_name.c_str()));
-    }
-    return ml.packed_expert_view(carrier, tn.str(), entry.type, ne, entry.offset_in_expert, entry.expert_stride);
 }
 
 llama_model_base::llama_model_base(const struct llama_model_params & params) : llama_model(params), model(this), tn(model->arch),

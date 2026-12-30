@@ -158,7 +158,6 @@ std::unique_ptr<llama_moe_experts> llama_moe_experts::from_layout(
 
                 llama_moe_experts_entry entry;
                 entry.layer               = layer;
-                entry.tensor_family       = tensor_family;
                 entry.tensor_name         = layer_tensor_name(layer, tensor_family);
                 entry.packed_tensor_name  = tensor_name;
                 entry.offset_in_expert    = offset_in_expert;
@@ -168,7 +167,6 @@ std::unique_ptr<llama_moe_experts> llama_moe_experts::from_layout(
                 entry.bytes_per_expert    = bytes_per_expert;
                 entry.expert_stride       = expert_stride;
                 entry.expert_count        = layer_experts;
-                entry.tensor_bytes        = bytes_per_expert * (size_t) layer_experts;
 
                 if (!out->entries.emplace(entry.tensor_name, std::move(entry)).second) {
                     throw std::runtime_error(format(
@@ -191,18 +189,12 @@ std::unique_ptr<llama_moe_experts> llama_moe_experts::from_layout(
                 layer, covered, layer_experts));
         }
 
-        if ((int32_t) out->bytes_per_slot_layer.size() <= layer) {
-            out->bytes_per_slot_layer.resize((size_t) layer + 1, 0);
-        }
-        out->bytes_per_slot_layer[(size_t) layer] = layer_slot_bytes;
+        out->bytes_per_slot += layer_slot_bytes;
     }
 
     out->n_expert      = n_expert;
     out->n_expert_used = n_expert_used;
     out->n_layer       = (int32_t) layers.size();
-    for (size_t bytes : out->bytes_per_slot_layer) {
-        out->bytes_per_slot += bytes;
-    }
 
     if (out->entries.empty()) {
         throw std::runtime_error("expert layout declares no expert tensors");
@@ -238,14 +230,12 @@ std::vector<std::string> llama_moe_experts::region_names() const {
     names.reserve(entries.size());
     for (const auto & kv : entries) {
         const auto & name = kv.second.packed_tensor_name;
-        if (name.empty()) {
-            continue;
-        }
-        if (std::find(names.begin(), names.end(), name) == names.end()) {
+        if (!name.empty()) {
             names.push_back(name);
         }
     }
     std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
     return names;
 }
 
@@ -268,8 +258,4 @@ int32_t llama_moe_experts::layer_count() const {
 
 size_t llama_moe_experts::bytes_per_slot_all_layers() const {
     return bytes_per_slot;
-}
-
-const std::vector<size_t> & llama_moe_experts::bytes_per_slot_per_layer() const {
-    return bytes_per_slot_layer;
 }
