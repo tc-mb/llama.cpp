@@ -101,7 +101,8 @@ def check_suite(log, result, suite, case):
             check(re.search(r'20 layers, ' + q + r':\s+1126 slots', log), 'official group ' + q)
     else:
         check(int(reallocs[1]) == 0, 'unexpected LES reallocation')
-        check('4 groups, 4093.17 MiB resident; 120 prefill windows, 120 decode windows' in log and
+        check(('4 groups, 4093.17 MiB resident; 120 prefill windows, 120 decode windows' in log or
+               '4 groups, 4093.17 MiB planned; 120 projection views, decode windows' in log) and
               'x 40 layers = 1900 slots including prefetch' in log, 'LES layout')
         check(result['published'] >= result['pf_used'] > 0 and result['les_read_mib'] > 0, 'LES reads')
         if case == 'long_4k':
@@ -172,9 +173,9 @@ def validate_cache(log, arm, mmap=False, les_cached=False, standard_les=False):
         for marker in (
                        '40 layers bound decode tensors', 'on cache=39 + prefetch=8 slots/layer (unified LRU)',
                        'prefill-resident: on up to 32 ', 'lookahead-prefetch: on depth=8 read=8 window=on',
-                       'layer widths on)', 'per-layer widths on', '(first MoE layers ' + prefix + ' '):
+                       'layer widths on', 'per-layer widths on', '(first MoE layers ' + prefix + ' '):
             check(marker in log, 'missing ' + marker)
-        slot = re.search(r'MoE slot bank .*? ([\d.]+) MiB resident; .*?decode windows \(c=(\d+),', log)
+        slot = re.search(r'MoE slot bank .*? ([\d.]+) MiB (?:resident; .*?decode windows \(|planned; \d+ projection views, decode windows )c=(\d+),', log)
         look = re.search(r'lookahead-prefetch: armed=[^\n]+', log)
         bank = re.search(r'decode-bank-l0: hits=(\d+) loads=(\d+)', log)
         total = re.search(r'total\[final\]: miss=(\d+) bytes=([\d.]+) MiB pread=(\d+)ms', log)
@@ -252,7 +253,7 @@ def launch(args, folder, case, r, label, initial, standard_les=False):
         cmd.append('LLAMA_MOE_LOG_EVERY_STEP=1')
     cmd += [str(exe), '-m', str(model), '-f', str(prompt), '-no-cnv', '-n', '128', '--ignore-eos',
             '--temp', '0', '-s', '42', '--fit', 'off', '-c', '8192' if case=='long_4k' else '4096',
-            '-b', '512', '-ub', '512', '-t', '4', '-tb', '4', '-ngl', '99', '--perf', '-lv', '4', '-nr']
+            '-b', '512', '-ub', '512', '-t', '4', '-tb', '4', '-ngl', '99', '--perf', '-lv', str(getattr(args, 'verbosity', 4)), '-nr']
     if les:
         cmd += ['--moe-slot-bank', '256', '--moe-decode-window', '39', '--moe-prefill-resident', '32']
     else:

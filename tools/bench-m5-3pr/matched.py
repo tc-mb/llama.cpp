@@ -23,32 +23,49 @@ SERVERS = {'official': '5924ccd32fa1fa5f4186e6d42c871de792cf167c2b8c212a78b27823
            'les': '30cce448473a91b10e53a35ac8ef192fc4bac8f7b148dd612c9aee15110110e6'}
 
 
-def setup(output, schedule):
+def setup(output, schedule, candidate=None):
     args = argparse.Namespace(output=output, build=BUILD, inputs=ROOT/'les-inputs-20261228',
                               models=ROOT/'models', helper=output/'cache-pages', calibrations=0,
                               openmp=True, pair=REVS, revisions=REVS, binaries={})
-    args.les_update = args.p0_control = args.buffered = args.coverage = args.trace_4k = False
+    revisions = REVS
+    if candidate:
+        revisions = {'les': REVS['les'], 'les-updated': candidate.revision}
+        args.revisions = args.pair = revisions
+        args.les_update = candidate.build
+        args.vision_builds = {'les': BUILD/'les', 'les-updated': candidate.build/'les'}
+        # Both builds run at the same verbosity to validate the counters now logged at DEBUG.
+        args.verbosity = 5
+    else:
+        args.les_update = False
+    args.p0_control = args.buffered = args.coverage = args.trace_4k = False
     args.cache_test = args.les_cache_test = False
     check(Path.cwd() == ROOT/'mc3-bench' and not read('git','status','--porcelain'), 'bench checkout')
     check(read('sysctl','-n','machdep.cpu.brand_string') == 'Apple M5' and
           read('sysctl','-n','hw.memsize') == '34359738368', 'unexpected hardware')
     check('AC Power' in read('pmset','-g','batt') and bench.idle(), 'need AC and idle model host')
     check((BUILD/'exit-code').read_text().strip() == '0', 'build failed')
-    for arm, rev in REVS.items():
-        d = BUILD/arm
+    for arm, rev in revisions.items():
+        d = args.vision_builds[arm] if candidate else BUILD/arm
+        if arm == 'les-updated':
+            check((candidate.build/'exit-code').read_text().strip() == '0', 'candidate build failed')
         repo = BUILD/'upstream' if arm == 'official' else ROOT/'les-stable23-1229'
-        check(read('git','-C',str(repo),'rev-parse','HEAD') == rev == (d/'revision').read_text().strip(),
-              'revision '+arm)
+        check((d/'revision').read_text().strip() == rev, 'revision '+arm)
+        if candidate and arm == 'les':
+            check(read('git','-C',str(repo),'merge-base',rev,candidate.revision) == rev, 'candidate ancestry')
+        else:
+            check(read('git','-C',str(repo),'rev-parse','HEAD') == rev, 'source '+arm)
         check(not read('git','-C',str(repo),'status','--porcelain'), 'product checkout')
-        check((d/'tree').read_text().strip() == read('git','-C',str(repo),'rev-parse','HEAD^{tree}'), 'tree')
+        check((d/'tree').read_text().strip() == read('git','-C',str(repo),'rev-parse',rev+'^{tree}'), 'tree')
         config = (d/'build/CMakeCache.txt').read_text().splitlines()
         for x in ('CMAKE_BUILD_TYPE:STRING=Release', 'GGML_OPENMP_ENABLED:INTERNAL=ON',
                   'GGML_METAL:BOOL=ON', 'GGML_METAL_EMBED_LIBRARY:BOOL=ON', 'LLAMA_BUILD_MTMD:BOOL=ON',
                   'LLAMA_BUILD_SERVER:BOOL=ON', 'CMAKE_HOME_DIRECTORY:INTERNAL='+str(repo)):
             check(x in config, x)
-        check(sha(d/'binaries.sha256') == DIGESTS[arm], 'manifest '+arm)
+        check(sha(d/'binaries.sha256') == (candidate.digest if arm == 'les-updated' else DIGESTS[arm]), 'manifest '+arm)
         sums = {Path(f).name:h for h,f in (line.split() for line in (d/'binaries.sha256').read_text().splitlines())}
-        sums['libllama-server-impl.dylib'] = SERVERS[arm]
+        if arm != 'les-updated':
+            sums['libllama-server-impl.dylib'] = SERVERS[arm]
+        check(set(sums) == set(args.binaries.get('les', sums)), 'binary set '+arm)
         check(all(sha(d/'build/bin'/k) == v for k,v in sums.items()), 'binaries '+arm)
         args.binaries[arm] = sums
     check(sha(args.inputs/'manifest.json') == MANIFEST, 'input manifest')
@@ -63,7 +80,8 @@ def setup(output, schedule):
     check(not args.helper.exists() and not (output/'metadata.json').exists(), 'fresh directory required')
     subprocess.run(['/usr/bin/cc','-O2','-Wall','-Wextra','-Werror',str(SUPPORT/'cache-pages.c'),
                     '-o',str(args.helper)],env=bench.CLEAN,check=True)
-    dump(output/'metadata.json', dict(build=str(BUILD), binaries=args.binaries, revisions=REVS, assets=args.assets,
+    dump(output/'metadata.json', dict(build=str(BUILD), binaries=args.binaries, revisions=revisions,
+         candidate=str(candidate.build) if candidate else None, assets=args.assets,
          harness=read('git','rev-parse','HEAD'), support=OLD, files=args.files, models=HASHES, budget=ENTRY,
          openmp=True, order=schedule, time=now()))
     args.binaries = {arm:{k:sums[k] for k in vision.BINARIES} for arm,sums in args.binaries.items()}
@@ -71,7 +89,7 @@ def setup(output, schedule):
 
 
 def run_one(args, folder, case, r, arm, initial):
-    args.suite = args.refactor = arm == 'les'
+    args.suite = args.refactor = arm.startswith('les')
     if case in vision.CASES:
         result = vision.launch(args, folder, case, r, arm, initial)
         check(result['sha'] == REFERENCES[case], 'unexpected visual output')
@@ -80,36 +98,50 @@ def run_one(args, folder, case, r, arm, initial):
         result = compare.launch(args, folder, case, r, arm, initial)
     record = json.loads((folder/'commands.jsonl').read_text().splitlines()[-1])
     cmd = record['cmd']
-    check(record['name'] == arm and record['revision'] == REVS[arm], 'arm')
-    check(cmd[cmd.index('-m')+1] == str(args.models/(bench.PACKED if arm=='les' else bench.ORIGINAL)), 'model')
+    check(record['name'] == arm and record['revision'] == args.revisions[arm], 'arm')
+    check(cmd[cmd.index('-m')+1] == str(args.models/(bench.PACKED if arm.startswith('les') else bench.ORIGINAL)), 'model')
     check((result['tokens'],result['steps']) == (TOKENS[case],127), 'token counts')
     check(int(re.search(r'(\d+)\s+swaps\b', (folder/(arm+'.time')).read_text())[1]) == 0, 'swapped')
-    if arm == 'les':
+    if arm.startswith('les'):
+        if args.les_update:
+            log = (folder/(arm+'.log')).read_text(errors='replace')
+            marker = '4093.17 MiB planned; 120 projection views' if arm == 'les-updated' else '4093.17 MiB resident; 120 prefill windows'
+            check(marker in log, 'unexpected slot layout '+arm)
+            check(cmd[cmd.index('-lv')+1] == str(args.verbosity), 'log level')
         check(result['published'] >= result['pf_used'] > 0 and result['les_read_mib'] > 0, 'LES activity')
     else:
         check(result['mc_slots'] == 2252 and result['reader'] == 'staged', 'upstream reader')
     return result
 
 
-def schedule():
-    for i,case in enumerate(TOKENS):
+def schedule(arms, cases):
+    for i,case in enumerate(cases):
         for r in range(5):
-            yield case, r, list(REVS)[::(-1 if (i+r)%2 else 1)]
+            yield case, r, list(arms)[::(-1 if (i+r)%2 else 1)]
 
 
-def run(output):
-    order = list(schedule())
-    args = setup(output, order)
+def run(output, candidate):
+    labels = vision.PAIR if candidate else list(REVS)
+    cases = candidate.cases if candidate else TOKENS
+    order = list(schedule(labels, cases))
+    args = setup(output, order, candidate)
     initial = start(args)
     for i,(case,r,arms) in enumerate(order):
+        if candidate and i:
+            delay = 90 if r == 0 else (30 if case == 'long_4k' else 10)
+            print(now(), 'cooling', delay, flush=True)
+            time.sleep(delay)
         for attempt in range(1,4):
             folder = output/f'{i:03d}.{case}.r{r}.4096.a{attempt}'
             folder.mkdir()
             print(now(), folder.name, arms, flush=True)
             try:
-                a,b = [run_one(args, folder, case, r, arm, initial) for arm in arms]
-                check(a['sha'] == b['sha'] and (folder/'les.out').read_bytes() ==
-                      (folder/'official.out').read_bytes(), 'output mismatch '+case)
+                a = run_one(args, folder, case, r, arms[0], initial)
+                if candidate:
+                    time.sleep(30 if case == 'long_4k' else 10)
+                b = run_one(args, folder, case, r, arms[1], initial)
+                check(a['sha'] == b['sha'] and (folder/(arms[0]+'.out')).read_bytes() ==
+                      (folder/(arms[1]+'.out')).read_bytes(), 'output mismatch '+case)
                 check(abs(a['mib'] - b['mib']) < 1.02, 'budget')
                 (folder/'complete').write_text(now()+'\n')
                 break
@@ -129,6 +161,13 @@ def run(output):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('output',type=Path)
+    parser.add_argument('--build', type=Path)
+    parser.add_argument('--revision')
+    parser.add_argument('--digest')
+    parser.add_argument('--cases', nargs='+', choices=list(TOKENS), default=list(TOKENS))
+    opts = parser.parse_args()
+    if opts.build:
+        check(opts.revision and opts.digest and opts.build.is_absolute(), 'missing candidate build details')
     with (BUILD/'active.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        run(parser.parse_args().output)
+        run(opts.output, opts if opts.build else None)

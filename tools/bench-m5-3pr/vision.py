@@ -77,7 +77,7 @@ def validate(log, arm, case, standard_les=False):
 
 
 def launch(args,folder,case,r,arm,initial,standard_les=False):
-    root=args.build/arm/'build/bin'
+    root=(args.vision_builds[arm] if hasattr(args, 'vision_builds') else args.build/arm)/'build/bin'
     exe=root/'llama-mtmd-cli'
     img,txt,_=CASES[case]
     model=args.models/(bench.PACKED if (arm in PAIR and not standard_les) or arm == 'packed' else bench.ORIGINAL)
@@ -97,7 +97,7 @@ def launch(args,folder,case,r,arm,initial,standard_les=False):
     prompt=(ASSETS/txt).read_text().rstrip('\n')
     cmd=env+[str(exe),'-m',str(model),'--mmproj',str(proj),'--image',str(ASSETS/img),'-p',prompt,
              '-n','128','--ignore-eos','--temp','0','-s','42','--fit','off','-b','512','-ub','512',
-             '-t','4','-tb','4','-ngl','99','--perf','-lv','4','-c','4096','-nr']+flags
+             '-t','4','-tb','4','-ngl','99','--perf','-lv',str(getattr(args, 'verbosity', 4)),'-c','4096','-nr']+flags
     meta=dict(arm=arm, case=case, round=r, revision=args.revisions[arm], plan=ENTRY, assets=args.assets,
               binaries={k:sha(root/k) for k in BINARIES})
     if args.refactor:
