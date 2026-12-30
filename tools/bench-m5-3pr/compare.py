@@ -39,7 +39,11 @@ MERGED = '67e516c0c3ebb7c94574e68324871aeeff6ac8a2'
 P0 = '204e9e10e0c884dd0598f60fd708b37dde1d95ed'
 P0_BINARIES = '9a9cfd3be689b77b9922bbc441c8559e23316f9f5238706a71cefce405e36aa3'
 CONTEXT = 'c030ae7580d961abf2c99fa8577be5cd8a93e24d'
-CONTEXT_BINARIES = '508bd810d5d2b757f342e3f914ce20665a4c1ea75b804790443b0f6b39d97759'
+UNIFIED = 'c36fe0ebfc3cb58c4a656be7ef52ab6c98d0f246'
+BASELINES = {
+    CONTEXT: ('lesctxfinal.GLtdYsjU', '508bd810d5d2b757f342e3f914ce20665a4c1ea75b804790443b0f6b39d97759'),
+    UNIFIED: ('lesufinal.14Foo0Fb', 'e8d018a41c4c1ecae0234569c9a795b2ffa7f29fd8df1a384be57a3d21548551'),
+}
 UPDATE = {'les': LES_PAIR['les-fixed'], 'les-updated': MERGED, 'official-updated': MERGED}
 
 
@@ -79,10 +83,12 @@ def update_blocks(rounds=3, reverse_4k=False):
         yield case, 0, ('official-updated',)
 
 
-def suite_blocks(suite, case):
+def suite_blocks(suite, case, reverse=False):
     # Preserve the lead arm of each original LES pair, including the warmup.
     for prompt, r, order in update_blocks(6):
         if prompt == case and len(order) == 2:
+            if reverse:
+                order = order[::-1]
             yield prompt, r, tuple(label.replace('les', suite) for label in order)
 
 
@@ -273,8 +279,8 @@ def launch(args, folder, case, r, label, initial):
         result.update(f_nocache=meta['f_nocache'], label=label)
     if args.cache_test or (args.les_update and not les):
         check(result['mc_slots'] == 2252, 'unexpected slot count')
-    if args.suite:
-        check_suite(log, result, args.suite, case)
+    if args.suite or (args.trace_4k and args.refactor_base == UNIFIED):
+        check_suite(log, result, arm, case)
     result.update(case=case, arm=arm, round=r, budget=4096, limit=8192,
                   diagnostic=bool(args.coverage or mode=='buffered' or args.p0_control or args.trace_4k))
     dump(folder/(label+'.json'), result)
@@ -286,7 +292,7 @@ def launch(args, folder, case, r, label, initial):
 def run(args):
     todo = [('t8', 0, ('combined',))] if args.coverage else list(blocks())
     if args.suite:
-        todo = list(suite_blocks(args.suite, args.case))
+        todo = list(suite_blocks(args.suite, args.case, args.reverse_suite))
     elif args.trace_4k:
         # Warm up once. The six formal pairs use a frozen balanced shuffle.
         pair = ('les', 'les-updated')
@@ -345,7 +351,8 @@ def main():
     group.add_argument('--les-update', type=Path, help='compare LES before and after merging master and check the official cache')
     p.add_argument('--refactor-base', metavar='COMMIT', help='use a verified descendant of the merged tree as the baseline')
     p.add_argument('--refactor', metavar='COMMIT', help='pair a refactor of the merged LES tree with its baseline (six balanced trials)')
-    p.add_argument('--suite', choices=('les', 'official'), help='run one isolated cache comparison against c030ae758')
+    p.add_argument('--suite', choices=('les', 'official'), help='run one isolated cache comparison against an archived baseline')
+    p.add_argument('--reverse-suite', action='store_true', help='reverse both arms of every --suite pair, including warmup')
     p.add_argument('--case', choices=('t8', 'long_4k'), help='prompt for --suite, one warmup pair and six measured pairs')
     p.add_argument('--reverse-4k', action='store_true', help='reverse each 4K refactor pair, keeping the short lead-in unchanged')
     p.add_argument('--trace-4k', action='store_true', help='diagnose 4K pairs with per-step logs and SSD driver counters')
@@ -359,9 +366,13 @@ def main():
         args.pair = {'les-a': P0, 'les-b': P0}
     check(not args.refactor_base or args.refactor, '--refactor-base requires --refactor')
     check(bool(args.suite) == bool(args.case), 'use --suite and --case together')
+    check(not args.reverse_suite or args.suite, '--reverse-suite requires --suite')
+    archived = bool(args.suite) or args.refactor_base == UNIFIED
+    if archived:
+        check(args.refactor and args.refactor_base in BASELINES, 'expected --refactor and an archived --refactor-base')
+        directory, binaries = BASELINES[args.refactor_base]
+        check(args.build == ROOT/directory, 'wrong baseline directory, expected '+directory)
     if args.suite:
-        check(args.refactor and args.refactor_base == CONTEXT and args.build == ROOT/'lesctxfinal.GLtdYsjU',
-              'suite requires --refactor with the archived c030ae758 baseline')
         check(not args.trace_4k and not args.reverse_4k and args.start == 0, 'suite requires a full standard run')
     check(not args.reverse_4k or (args.refactor and args.start == 0), '--reverse-4k requires a full --refactor run')
     check(not args.trace_4k or (args.refactor and not args.reverse_4k and args.start == 0),
@@ -394,11 +405,11 @@ def main():
         check((les/(name+'.sha256')).read_text().split()[0] == value, name+' checksum')
     with (args.build/'active.lock').open('a') as lock, contextlib.ExitStack() as locks:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if args.suite:
+        if archived:
             candidate_lock = locks.enter_context((args.les_update/'active.lock').open('a'))
             fcntl.flock(candidate_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             check(subprocess.run(['pgrep', '-x', 'context-check']).returncode == 1, 'context check running')
-            check(sha(args.build/'les/binaries.sha256') == CONTEXT_BINARIES, 'different baseline binaries')
+            check(sha(args.build/'les/binaries.sha256') == binaries, 'different baseline binaries')
         args.helper = args.output/'cache-pages'
         check(not args.helper.exists() and not (args.output/'metadata.json').exists(), 'use a new output directory')
         arms = ('official', 'combined') if args.cache_test else tuple(REVISIONS)
@@ -437,7 +448,7 @@ def main():
                     if args.refactor:
                         for parent, child in ((MERGED, base), (base, 'HEAD')):
                             check(read('git','-C',str(repo),'merge-base',parent,child) == parent, 'unexpected refactor base')
-                        if args.suite:
+                        if archived:
                             check((d/'parents').read_text().strip() == read('git','-C',str(repo),'rev-parse',ref+'^1'), 'parent mismatch')
                             for record in ('original.sha256', 'packed.sha256', 'verify.log'):
                                 check((d/record).read_bytes() == (les/record).read_bytes(), 'weight verification mismatch '+record)
@@ -484,7 +495,7 @@ def main():
             paired_cases = (args.case,)
         dump(args.output/'metadata.json', dict(start=args.start, build=str(args.build), manifest=MANIFEST,
              harness=read('git','rev-parse','HEAD'), revisions=args.pair or {a: REVISIONS[a] for a in arms},
-             updated_build=str(args.les_update or ''), suite=args.suite,
+             updated_build=str(args.les_update or ''), suite=args.suite, reverse_suite=args.reverse_suite,
              fixed_build=str(args.les_fix or ''), files=args.files,
              cases={k: CASES[k] for k in paired_cases} if cache_test else CASES,
              p0_control=args.p0_control, reverse_4k=args.reverse_4k, trace_4k=args.trace_4k,

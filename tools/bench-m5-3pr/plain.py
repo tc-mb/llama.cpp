@@ -8,7 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from compare import CONTEXT, CONTEXT_BINARIES, MANIFEST, ROOT, bench, check, dump, now, read, sha
+from compare import BASELINES, CONTEXT, MANIFEST, ROOT, bench, check, dump, now, read, sha
 
 
 def digest(path):
@@ -69,10 +69,12 @@ def main():
     parser.add_argument('build', type=Path, help='candidate build root')
     parser.add_argument('output', type=Path)
     parser.add_argument('--refactor', required=True)
+    parser.add_argument('--refactor-base', choices=BASELINES, default=CONTEXT)
     parser.add_argument('--prepare', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     repo = ROOT/'les-stable23-1229'
-    base = ROOT/'lesctxfinal.GLtdYsjU'
+    directory, binaries = BASELINES[args.refactor_base]
+    base = ROOT/directory
     source = ROOT/'models'/bench.ORIGINAL
     model = args.output/'plain-slice.gguf'
     prompt = ROOT/'les-inputs-20261228/t8.txt'
@@ -83,13 +85,13 @@ def main():
         check(digest(source) == '9ecf91e814d7e9adc64325b1b65f8628a9b1bb8da4f61a92869ca7489bfd888e', 'source SHA')
         slice_model(source, model)
         return
-    check(args.refactor != CONTEXT and args.refactor == read('git', '-C', str(repo), 'rev-parse', 'HEAD') and
-          read('git', '-C', str(repo), 'merge-base', CONTEXT, 'HEAD') == CONTEXT and
+    check(args.refactor != args.refactor_base and args.refactor == read('git', '-C', str(repo), 'rev-parse', 'HEAD') and
+          read('git', '-C', str(repo), 'merge-base', args.refactor_base, 'HEAD') == args.refactor_base and
           not read('git', '-C', str(repo), 'status', '--porcelain'), 'runtime checkout')
     manifest = prompt.parent/'manifest.json'
     check(sha(manifest) == MANIFEST and sha(prompt) == json.loads(manifest.read_text())['input'][prompt.name], 'prompt')
-    check(sha(base/'les/binaries.sha256') == CONTEXT_BINARIES, 'baseline binaries')
-    builds = [('plain', base, CONTEXT), ('plain-updated', args.build, args.refactor)]
+    check(sha(base/'les/binaries.sha256') == binaries, 'baseline binaries')
+    builds = [('plain', base, args.refactor_base), ('plain-updated', args.build, args.refactor)]
     with (base/'active.lock').open('a') as left, (args.build/'active.lock').open('a') as right:
         for lock in (left, right):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
