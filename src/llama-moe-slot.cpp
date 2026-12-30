@@ -287,9 +287,6 @@ struct lookahead_expert_prefetch {
     int32_t read_n = 0;  // how many of the predicted ids to actually read (0 = predict only)
     int32_t n_expert = 0;
     int32_t last_moe_layer = -1;
-    // window mode: the worker writes into the target layer's own decode window (the only
-    // mode in this build; the shared bank has no separate decode tensors)
-    bool window_mode = true;
 
     read_expert_fn read_fn;
 
@@ -313,8 +310,6 @@ struct lookahead_expert_prefetch {
     int32_t q_n = 0;
     int32_t q_expert[kMaxDepth] = {};
     std::vector<int32_t> q_keep;
-    int32_t arm_layer = -1;
-    int32_t arm_n = 0;
     const bool adaptive = moe_env_on("LLAMA_MOE_ADAPT_READ", false);
     uint64_t trimmed_busy = 0;
     uint64_t trimmed_idle = 0;
@@ -370,12 +365,6 @@ struct lookahead_expert_prefetch {
             th.join();
         }
         enabled = false;
-    }
-
-    void reset() {
-        std::lock_guard<std::mutex> lk(mtx);
-        arm_layer = -1;
-        arm_n = 0;
     }
 
     void report() const {
@@ -527,8 +516,6 @@ struct lookahead_expert_prefetch {
             LesIoPool::get_lookahead().run(n, n_th, [&](int k) { read_at(k); });
             {
                 std::lock_guard<std::mutex> lk(mtx);
-                arm_layer = layer;
-                arm_n = n;
                 job_running = false;
             }
             cv_done.notify_all();
@@ -558,7 +545,6 @@ public:
         int n_th = 0;
         int64_t wall_ns = 0;
         int64_t pread_sum_ns = 0;
-        int64_t pread_max_ns = 0;
         int64_t wincopy_sum_ns = 0;
         size_t wincopy_bytes = 0;
         size_t bytes = 0;
@@ -756,7 +742,7 @@ public:
         if (n_enabled == 0) {
             throw std::runtime_error("MoE slot runtime: model has no routed expert layers");
         }
-        resolve_decode_window();
+        const int32_t usable_min = resolve_decode_window();
         bind_records();
         if (decode_window > 0) {
             moe_log("decode-cache: %d layers bound decode tensors (base cache %d + prefetch %d slots, pack %d/%d)",
@@ -832,29 +818,9 @@ public:
                 promote_budget = 0;
             }
             if (promote_budget > 0) {
-                int32_t usable_min = 0;
-                for (size_t il = 0; il < layers.size(); ++il) {
-                    if (!layers[il].enabled || layers[il].window_width <= 0) {
-                        continue;
-                    }
-                    const int32_t usable = layers[il].window_width - (prefetch_unified ? 0 : prefetch_slots);
-                    if (usable > 0 && (usable_min == 0 || usable < usable_min)) {
-                        usable_min = usable;
-                    }
-                }
-                if (usable_min <= 0) {
-                    usable_min = decode_window;
-                }
                 promote_budget = std::min(promote_budget, usable_min);
-                size_t bytes_per_layer = 0;
-                for (const auto & st : layers) {
-                    if (st.enabled && st.pack_bytes > 0) {
-                        bytes_per_layer = st.pack_bytes;
-                        break;
-                    }
-                }
                 const float mib = (float) ((double) promote_budget * (double) model.moe_experts_layer_count() *
-                                           (double) bytes_per_layer / 1024.0 / 1024.0);
+                                           (double) stride0 / 1024.0 / 1024.0);
                 moe_log("prefill-resident: on up to %d experts/layer written back to the decode window "
                         "(%.0f MiB memcpy per frame)",
                         (int) promote_budget, (double) mib);
@@ -996,12 +962,12 @@ public:
         }
     }
 
-    // Limit the batch width to what the narrowest window can serve.
-    void resolve_decode_window() {
+    // Limit the batch width and return the same usable slot count for prefill writeback.
+    int32_t resolve_decode_window() {
         const int32_t want = model.moe_decode_window();
         if (want < 1) {
             moe_log("decode-cache: off (--moe-decode-window / LLAMA_MOE_DECODE_WINDOW not set)");
-            return;
+            return 0;
         }
         decode_window = want;
         prefetch_slots = model.moe_prefetch_slots();
@@ -1031,10 +997,10 @@ public:
             moe_log("decode-cache: per-layer widths %s (first MoE layers %s)",
                     std::getenv("LLAMA_MOE_LAYER_WINDOWS") ? "on" : "off (uniform)", dist.c_str());
         }
+        int32_t cache_min = 0;
         {
             const char * rows_env = std::getenv("LLAMA_MOE_WINDOW_MAX_ROWS");
             const int32_t rows_want = std::max(1, rows_env && *rows_env ? std::atoi(rows_env) : 1);
-            int32_t cache_min = 0;
             for (size_t il = 0; il < layers.size(); ++il) {
                 if (!layers[il].enabled || layers[il].window_width <= 0) {
                     continue;
@@ -1071,6 +1037,7 @@ public:
         }
         moe_log("decode-cache: on cache=%d + prefetch=%d slots/layer (%s) x %d layers = %zu slots including prefetch",
                 decode_window, prefetch_slots, prefetch_unified ? "unified LRU" : "partitioned", n_enabled, total);
+        return cache_min;
     }
 
     // Claim a slot in the target layer's decode window for an asynchronous prefetch.
@@ -1667,7 +1634,6 @@ public:
                 t.n_win = 1;
             } else {
                 t.pread_sum_ns = read_expert_directv(state, item.expert, item.slot, window_mode);
-                t.pread_max_ns = t.pread_sum_ns;
                 t.n = 1;
                 t.bytes = state.pack_bytes;
             }
@@ -1734,7 +1700,6 @@ public:
                 t.n += pending[i].window_slot < 0;
                 t.n_win += pending[i].window_slot >= 0;
                 t.pread_sum_ns += dts[i];
-                t.pread_max_ns = std::max(t.pread_max_ns, dts[i]);
                 t.wincopy_sum_ns += win_dts[i];
                 t.wincopy_bytes += win_bytes[i];
             }
@@ -1752,7 +1717,6 @@ public:
                 throw std::runtime_error(errs[(size_t) i]);
             }
             t.pread_sum_ns += dts[(size_t) i];
-            t.pread_max_ns = std::max(t.pread_max_ns, dts[(size_t) i]);
             t.wincopy_sum_ns += win_dts[(size_t) i];
             t.wincopy_bytes += win_bytes[(size_t) i];
             if (pending[(size_t) i].window_slot >= 0) {
@@ -1799,7 +1763,6 @@ public:
             total.n_th = std::max(total.n_th, t.n_th);
             total.wall_ns += t.wall_ns;
             total.pread_sum_ns += t.pread_sum_ns;
-            total.pread_max_ns = std::max(total.pread_max_ns, t.pread_max_ns);
             total.wincopy_sum_ns += t.wincopy_sum_ns;
             total.wincopy_bytes += t.wincopy_bytes;
             total.bytes += t.bytes;
@@ -2124,14 +2087,7 @@ void llama_moe_slot_runtime::map_custom(
         int ith,
         int nth,
         void * userdata) {
-    GGML_UNUSED(nth);
-    if (ith != 0) {
-        return;
-    }
-    auto * data = static_cast<llama_moe_slot_runtime::impl::map_userdata *>(userdata);
-    const int64_t t0 = now_ns();
-    data->runtime->process(data->layer, src, dst);
-    data->runtime->add_process_ns(now_ns() - t0);
+    map_custom_lookahead(dst, src, nullptr, ith, nth, userdata);
 }
 
 void llama_moe_slot_runtime::map_custom_lookahead(
@@ -2338,11 +2294,7 @@ void llama_moe_slot_runtime::process(
     // the previous layer before taking the layer lock. Only the claimed prefix is kept; a
     // failed speculative batch is not a hit (prefill_target resets and this layer reads what
     // it needs normally). Only prefill (not the decode window) uses this path.
-    if (p.prefill_reads.valid()) {
-        p.join_prefill_prefetch();
-    } else {
-        p.prefill_target = -1;
-    }
+    p.join_prefill_prefetch();
     const bool reuse_windows = p.decode_window > 0;
     const bool separate_prefill = reuse_windows && !window_mode && p.pf_k < 2;
     const bool predict_prefill = separate_prefill && p.lookahead.enabled && p.lookahead.read_n > 0;
