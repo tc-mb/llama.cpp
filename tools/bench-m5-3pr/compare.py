@@ -92,7 +92,19 @@ def suite_blocks(suite, case, reverse=False):
             yield prompt, r, tuple(label.replace('les', suite) for label in order)
 
 
-def check_suite(log, result, suite, case):
+def check_window_layout(log, revision):
+    if revision == MERGED:
+        # feat logs base width * layers, leaving out overrides and reserved prefetch slots.
+        check('4 groups (family x quant), 4093.17 MiB resident; 120 prefill windows, 120 decode windows' in log
+              and 'x 40 layers = 1560 slots (' in log
+              and len(ENTRY['widths']) == 40 and sum(w + 8 for w in ENTRY['widths']) == 1900, 'feat layout')
+        return
+    check(('4 groups, 4093.17 MiB resident; 120 prefill windows, 120 decode windows' in log or
+           '4 groups, 4093.17 MiB planned; 120 projection views, decode windows' in log) and
+          'x 40 layers = 1900 slots including prefetch' in log, 'LES layout')
+
+
+def check_suite(log, result, suite, case, revision):
     reallocs = re.search(r'graph reallocs =\s+(\d+)\s+/\s+(\d+)', log)
     check(reallocs and int(reallocs[2]) == 0, 'graph size changed')
     if suite == 'official':
@@ -101,9 +113,7 @@ def check_suite(log, result, suite, case):
             check(re.search(r'20 layers, ' + q + r':\s+1126 slots', log), 'official group ' + q)
     else:
         check(int(reallocs[1]) == 0, 'unexpected LES reallocation')
-        check(('4 groups, 4093.17 MiB resident; 120 prefill windows, 120 decode windows' in log or
-               '4 groups, 4093.17 MiB planned; 120 projection views, decode windows' in log) and
-              'x 40 layers = 1900 slots including prefetch' in log, 'LES layout')
+        check_window_layout(log, revision)
         check(result['published'] >= result['pf_used'] > 0 and result['les_read_mib'] > 0, 'LES reads')
         if case == 'long_4k':
             batches = re.findall(r'\[les\] prefill #(\d+) tok=512 .*?pread_wall=[\d.]+ms .*?bytes=[\d.]+MiB', log)
@@ -286,7 +296,7 @@ def launch(args, folder, case, r, label, initial, standard_les=False):
     if args.cache_test or (args.les_update and not les):
         check(result['mc_slots'] == 2252, 'unexpected slot count')
     if args.suite or (args.trace_4k and args.refactor_base == UNIFIED):
-        check_suite(log, result, arm, case)
+        check_suite(log, result, arm, case, revision)
     result.update(case=case, arm=arm, round=r, budget=4096, limit=8192,
                   diagnostic=bool(args.coverage or mode=='buffered' or args.p0_control or args.trace_4k))
     dump(folder/(label+'.json'), result)

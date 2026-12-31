@@ -24,31 +24,37 @@ SERVERS = {'official': '5924ccd32fa1fa5f4186e6d42c871de792cf167c2b8c212a78b27823
 
 
 def setup(output, schedule, candidate=None):
-    args = argparse.Namespace(output=output, build=BUILD, inputs=ROOT/'les-inputs-20261228',
+    feat = getattr(candidate, 'feat_build', None)
+    baseline = feat or BUILD
+    args = argparse.Namespace(output=output, build=baseline, inputs=ROOT/'les-inputs-20261228',
                               models=ROOT/'models', helper=output/'cache-pages', calibrations=0,
                               openmp=True, pair=REVS, revisions=REVS, binaries={})
     revisions = REVS
     if candidate:
-        revisions = {'les': REVS['les'], 'les-updated': candidate.revision}
+        revisions = {'les': compare.MERGED if feat else REVS['les'], 'les-updated': candidate.revision}
         args.revisions = args.pair = revisions
         args.les_update = candidate.build
-        args.vision_builds = {'les': BUILD/'les', 'les-updated': candidate.build/'les'}
+        args.vision_builds = {'les': baseline/'les', 'les-updated': candidate.build/'les'}
         # Both builds run at the same verbosity to validate the counters now logged at DEBUG.
         args.verbosity = 5
     else:
         args.les_update = False
+    args.feat_pair = bool(feat)
     args.p0_control = args.buffered = args.coverage = args.trace_4k = False
     args.cache_test = args.les_cache_test = False
     check(Path.cwd() == ROOT/'mc3-bench' and not read('git','status','--porcelain'), 'bench checkout')
     check(read('sysctl','-n','machdep.cpu.brand_string') == 'Apple M5' and
           read('sysctl','-n','hw.memsize') == '34359738368', 'unexpected hardware')
     check('AC Power' in read('pmset','-g','batt') and bench.idle(), 'need AC and idle model host')
-    check((BUILD/'exit-code').read_text().strip() == '0', 'build failed')
+    check((baseline/'exit-code').read_text().strip() == '0', 'build failed')
     for arm, rev in revisions.items():
         d = args.vision_builds[arm] if candidate else BUILD/arm
         if arm == 'les-updated':
             check((candidate.build/'exit-code').read_text().strip() == '0', 'candidate build failed')
         repo = BUILD/'upstream' if arm == 'official' else ROOT/'les-stable23-1229'
+        if feat and arm == 'les':
+            repo = d/'src'
+            check(read('git','-C',str(repo),'rev-parse','HEAD') == rev, 'feat checkout')
         check((d/'revision').read_text().strip() == rev, 'revision '+arm)
         if candidate and arm == 'les':
             check(read('git','-C',str(repo),'merge-base',rev,candidate.revision) == rev, 'candidate ancestry')
@@ -61,9 +67,12 @@ def setup(output, schedule, candidate=None):
                   'GGML_METAL:BOOL=ON', 'GGML_METAL_EMBED_LIBRARY:BOOL=ON', 'LLAMA_BUILD_MTMD:BOOL=ON',
                   'LLAMA_BUILD_SERVER:BOOL=ON', 'CMAKE_HOME_DIRECTORY:INTERNAL='+str(repo)):
             check(x in config, x)
-        check(sha(d/'binaries.sha256') == (candidate.digest if arm == 'les-updated' else DIGESTS[arm]), 'manifest '+arm)
+        digest = candidate.digest if arm == 'les-updated' else DIGESTS[arm]
+        if feat and arm == 'les':
+            digest = candidate.feat_digest
+        check(sha(d/'binaries.sha256') == digest, 'manifest '+arm)
         sums = {Path(f).name:h for h,f in (line.split() for line in (d/'binaries.sha256').read_text().splitlines())}
-        if arm != 'les-updated':
+        if arm != 'les-updated' and not feat:
             sums['libllama-server-impl.dylib'] = SERVERS[arm]
         check(set(sums) == set(args.binaries.get('les', sums)), 'binary set '+arm)
         check(all(sha(d/'build/bin'/k) == v for k,v in sums.items()), 'binaries '+arm)
@@ -80,7 +89,7 @@ def setup(output, schedule, candidate=None):
     check(not args.helper.exists() and not (output/'metadata.json').exists(), 'fresh directory required')
     subprocess.run(['/usr/bin/cc','-O2','-Wall','-Wextra','-Werror',str(SUPPORT/'cache-pages.c'),
                     '-o',str(args.helper)],env=bench.CLEAN,check=True)
-    dump(output/'metadata.json', dict(build=str(BUILD), binaries=args.binaries, revisions=revisions,
+    dump(output/'metadata.json', dict(build=str(baseline), binaries=args.binaries, revisions=revisions,
          candidate=str(candidate.build) if candidate else None, assets=args.assets,
          harness=read('git','rev-parse','HEAD'), support=OLD, files=args.files, models=HASHES, budget=ENTRY,
          openmp=True, order=schedule, time=now()))
@@ -107,6 +116,8 @@ def run_one(args, folder, case, r, arm, initial):
             log = (folder/(arm+'.log')).read_text(errors='replace')
             marker = '4093.17 MiB planned; 120 projection views' if arm == 'les-updated' else '4093.17 MiB resident; 120 prefill windows'
             check(marker in log, 'unexpected slot layout '+arm)
+            if case in vision.CASES and getattr(args, 'feat_pair', False):
+                compare.check_window_layout(log, record['revision'])
             check(cmd[cmd.index('-lv')+1] == str(args.verbosity), 'log level')
         check(result['published'] >= result['pf_used'] > 0 and result['les_read_mib'] > 0, 'LES activity')
     else:
@@ -114,16 +125,16 @@ def run_one(args, folder, case, r, arm, initial):
     return result
 
 
-def schedule(arms, cases):
+def schedule(arms, cases, rounds=4):
     for i,case in enumerate(cases):
-        for r in range(5):
+        for r in range(rounds + 1):
             yield case, r, list(arms)[::(-1 if (i+r)%2 else 1)]
 
 
 def run(output, candidate):
     labels = vision.PAIR if candidate else list(REVS)
     cases = candidate.cases if candidate else TOKENS
-    order = list(schedule(labels, cases))
+    order = list(schedule(labels, cases, candidate.rounds if candidate else 4))
     args = setup(output, order, candidate)
     initial = start(args)
     for i,(case,r,arms) in enumerate(order):
@@ -165,9 +176,15 @@ if __name__ == '__main__':
     parser.add_argument('--revision')
     parser.add_argument('--digest')
     parser.add_argument('--cases', nargs='+', choices=list(TOKENS), default=list(TOKENS))
+    parser.add_argument('--rounds', type=int, choices=(2,4), default=4)
+    parser.add_argument('--feat-build', type=Path, help='Independent build with detached feat/support-les checkout in les/src')
+    parser.add_argument('--feat-digest')
     opts = parser.parse_args()
+    if opts.feat_build or opts.feat_digest:
+        check(opts.build and opts.feat_digest and opts.feat_build and opts.feat_build.is_absolute(),
+              'feat comparison requires both builds and both digests')
     if opts.build:
         check(opts.revision and opts.digest and opts.build.is_absolute(), 'missing candidate build details')
-    with (BUILD/'active.lock').open('a') as lock:
+    with ((opts.feat_build or BUILD)/'active.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         run(opts.output, opts if opts.build else None)
