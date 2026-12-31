@@ -395,7 +395,7 @@ def pack(args: argparse.Namespace) -> int:
     layout = build_layout(experts, n_expert, n_expert_used)
     check_layout(layout, None)
 
-    writer = GGUFWriter(out, arch, use_temp_file=True)
+    writer = GGUFWriter(out, arch)
     writer.add_custom_alignment(REGION_ALIGN)
 
     if f"{arch}.expert_count" not in source.fields:
@@ -421,24 +421,25 @@ def pack(args: argparse.Namespace) -> int:
     writer.add_array("les.moe.requires", REQUIRES)
     writer.add_string("les.moe.layout", json.dumps(layout, separators=(",", ":")))
 
-    # Resident tensors first: the load-time prefetch bound is the first expert region.
+    # Declare the layout first so the weights can be streamed straight to the output.
     for tensor in resident:
-        writer.add_tensor(tensor.name, tensor.data, raw_shape=tensor.data.shape,
-                          raw_dtype=tensor.tensor_type, tensor_endianess=source.endianess)
+        writer.add_tensor_info(tensor.name, tensor.data.shape, tensor.data.dtype, tensor.n_bytes, tensor.tensor_type)
 
     total_expert_bytes = 0
-    for layer_entry in layout["layers"]:
-        layer = layer_entry["layer"]
-        group = layer_entry["groups"][0]
-        block = interleave(layer_layout(experts[layer]), n_expert)
-        total_expert_bytes += block.nbytes
-        writer.add_tensor(group["tensor_name"], block.reshape(n_expert, 1, 1, group["expert_stride"]),
-                          raw_shape=(n_expert, 1, 1, group["expert_stride"]),
-                          raw_dtype=GGMLQuantizationType.I8)
+    for layer in layout["layers"]:
+        group = layer["groups"][0]
+        shape = (n_expert, 1, 1, group["expert_stride"])
+        size = n_expert * group["expert_stride"]
+        writer.add_tensor_info(group["tensor_name"], shape, np.dtype(np.uint8), size, GGMLQuantizationType.I8)
+        total_expert_bytes += size
 
     writer.write_header_to_file()
     writer.write_kv_data_to_file()
-    writer.write_tensors_to_file()
+    writer.write_ti_data_to_file()
+    for tensor in resident:
+        writer.write_tensor_data(tensor.data, tensor_endianess=source.endianess)
+    for layer in layout["layers"]:
+        writer.write_tensor_data(interleave(layer_layout(experts[layer["layer"]]), n_expert))
     writer.close()
 
     print(f"arch={arch}  resident_tensors={len(resident)}  layers={len(layout['layers'])}")
