@@ -56,6 +56,22 @@ def budget(model):
     return bank, windows
 
 
+def command(run, k, original, packed, bank, widths, prompt, steps):
+    bindir = run/('build-'+k)/'bin'
+    env = [f'DYLD_LIBRARY_PATH={bindir}:{Path.home()}/.local/libomp/lib','GGML_METAL_SHARED_BUFFERS_ENABLE=1']
+    if k == 'official':
+        env += ['LLAMA_MOE_CACHE_DIRECT_IO=1']
+        flags = ['-m',original,'-cmoe','-lm','mmap','--moe-cache-mib','4096','--moe-cache-cpu-share','0','--moe-cache-host-mib','0']
+    else:
+        env += ['LLAMA_MOE_F_NOCACHE=1','LLAMA_MOE_IO_PRIORITY=1','LLAMA_MOE_ADAPT_READ=1','LLAMA_MOE_RETAIN_REUSE=1',
+                'LLAMA_MOE_LAYER_WINDOWS='+','.join(f'{i}:{w}' for i,w in enumerate(widths))]
+        flags = ['-m',packed,'--moe-slot-bank',bank,'--moe-decode-window',min(widths),'--moe-prefill-resident','32']
+    cmd = [bindir/'llama-completion','-f',prompt,'-c',8192,'-b',512,'-ub',512,'-ngl',99,'-fa','on','-nr','--fit','off',
+           '-t',4,'-tb',4,'-s',42,'--temp',0,'-n',steps,'--ignore-eos','-st','--no-jinja','--no-conversation',
+           '--no-display-prompt','--perf','-lv',4]
+    return env+cmd+flags
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('run', type=Path)
@@ -100,20 +116,9 @@ def main():
     outputs = []
     counts = []
     for k in ['official','src']:
-        bindir = run/('build-'+k)/'bin'
-        env = [f'DYLD_LIBRARY_PATH={bindir}:{Path.home()}/.local/libomp/lib','GGML_METAL_SHARED_BUFFERS_ENABLE=1']
-        if k == 'official':
-            env += ['LLAMA_MOE_CACHE_DIRECT_IO=1']
-            flags = ['-m',original,'-cmoe','-lm','mmap','--moe-cache-mib','4096','--moe-cache-cpu-share','0','--moe-cache-host-mib','0']
-        else:
+        if k == 'src':
             time.sleep(15)
-            env += ['LLAMA_MOE_F_NOCACHE=1','LLAMA_MOE_IO_PRIORITY=1','LLAMA_MOE_ADAPT_READ=1','LLAMA_MOE_RETAIN_REUSE=1',
-                    'LLAMA_MOE_LAYER_WINDOWS='+','.join(f'{i}:{w}' for i,w in enumerate(widths))]
-            flags = ['-m',packed,'--moe-slot-bank',bank,'--moe-decode-window',min(widths),'--moe-prefill-resident','32']
-        cmd = [bindir/'llama-completion','-f',prompt,'-c',8192,'-b',512,'-ub',512,'-ngl',99,'-fa','on','-nr','--fit','off',
-               '-t',4,'-tb',4,'-s',42,'--temp',0,'-n',64,'--ignore-eos','-st','--no-jinja','--no-conversation',
-               '--no-display-prompt','--perf','-lv',4]
-        outputs.append(execute(k,env+cmd+flags))
+        outputs.append(execute(k,command(run, k, original, packed, bank, widths, prompt, 64)))
         log = (case/(k+'.log')).read_text(errors='replace')
         check('MTL0 (Apple M5)' in log and not re.search('F_NOCACHE .*failed|failed to set F_NOCACHE|direct I/O read failed|'
               'out of memory|fallback to shared bank|failed to decode|disabled after a failed read', log, re.I), 'backend')
