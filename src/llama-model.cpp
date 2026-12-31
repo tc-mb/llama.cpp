@@ -2453,12 +2453,16 @@ void llama_model_base::load_tensors_hadamard() {
         for (const auto & entry : *blocks) {
             const std::string & weight_name = entry.first;
             const uint32_t block_size = entry.second;
+            ggml_backend_buffer_type_t buft = nullptr;
             const ggml_tensor * weight = get_tensor(weight_name.c_str());
             if (hdmd.tied_output && weight_name == "token_embd.weight") {
                 weight = target == &hdmd.rot ? output : tok_embd;
                 if (!weight || strcmp(weight->name, "token_embd.weight") != 0) {
                     throw std::runtime_error("prism.hadamard.tied_output is not bound to the token embedding");
                 }
+            } else if (!weight && pimpl->moe_meta) {
+                // Bind the transform to the logical expert shared by both slot views.
+                weight = get_tensor_meta(weight_name.c_str(), buft);
             }
             if (weight == nullptr) {
                 throw std::runtime_error(format("prism.hadamard weight not found: %s", weight_name.c_str()));
@@ -2468,11 +2472,13 @@ void llama_model_base::load_tensors_hadamard() {
                     "prism.hadamard block size %u does not divide input dimension %lld for %s",
                     block_size, (long long) weight->ne[0], weight_name.c_str()));
             }
-            if (weight->buffer == nullptr) {
+            if (weight->buffer) {
+                buft = ggml_backend_buffer_get_type(weight->buffer);
+            }
+            if (!buft) {
                 throw std::runtime_error(format("prism.hadamard weight has no buffer: %s", weight_name.c_str()));
             }
 
-            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(weight->buffer);
             // CPU extra buffer types (e.g. CPU_REPACK) only accept tensors they can repack
             if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
                 if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
