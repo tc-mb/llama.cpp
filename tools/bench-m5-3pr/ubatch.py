@@ -19,7 +19,7 @@ def build(output, name, path):
     lib = path/'build/bin'
     cmd = ['/usr/bin/clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O2',
            '-I'+str(repo/'include'), '-I'+str(repo/'ggml/include'), str(HERE/'ubatch.cpp'),
-           '-L'+str(lib), '-llama', '-Wl,-rpath,'+str(lib), '-o', str(output/('les-ubatch-'+name))]
+           str(lib/'libllama.dylib'), '-Wl,-rpath,'+str(lib), '-o', str(output/('les-ubatch-'+name))]
     dump(output/(name+'.build.json'), cmd)
     subprocess.run(cmd, check=True)
 
