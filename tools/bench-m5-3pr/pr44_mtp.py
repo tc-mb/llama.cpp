@@ -8,7 +8,7 @@ import compare
 import pr44_spec
 import qwen4
 from compare import ROOT, check, dump, now, read, sha
-from pr44_checks import BASE, PORT, guarded, setup
+from pr44_checks import BASE, PORT, env, guarded, setup
 from pr44_compat import measure
 from pr44_control import QWEN_HASH
 
@@ -39,7 +39,12 @@ def spec(args,folder,initial,kind):
         key=layers+'-'+phase
         counts[key]=counts.get(key,0)+1
         check(int(i)==counts[key], 'nonsequential counter '+str((key,i,counts[key])))
-    check(set(counts)=={'1-decode','1-prefill','4-decode','4-prefill'},'missing counters '+str(counts))
+    # This greedy trace verifies two or three tokens per target pass. Only the head drafts one at a time.
+    check(counts=={'1-decode':28,'1-prefill':16,'4-prefill':16},'batch counts '+str(counts))
+    trunk=[n for _,_,n,k in phases if k=='4']
+    head=[n for _,_,n,k in phases if k=='1' and n!='1']
+    check(trunk==head and trunk[:2]==['2','4'] and sum(map(int,trunk[2:]))==info['generated']+14,
+          'warmup, prompt or draft verification sizes')
     widths=re.findall(r'first MoE layers ([\d: ]+)\)',log)
     expected={'split':[[12,12,12,12],[12]],'widths':[[9,10,11,12],[15]],'bank':[]}[kind]
     check([[int(v) for v in re.findall(r':(\d+)',s)] for s in widths]==expected,'layer index '+str(widths))
@@ -52,6 +57,19 @@ def spec(args,folder,initial,kind):
 
 
 def normal(args,folder,initial,arm):
+    if arm=='single':
+        path=args.fixtures/'prepare.a1'/'trunk-les.gguf'
+        cmd=env(args.bin)+['LLAMA_MOE_LOG_EVERY_STEP=1',str(args.bin/'llama-completion'),'-m',str(path),
+                          '-p',pr44_spec.PROMPT,'-n','16','--temp','0','--ignore-eos','-s','42','-nr','-lv','5',
+                          '-c','512','-b','128','-ub','128','-t','4','-tb','4','-ngl','99','--fit','off',
+                          '--no-conversation','--no-display-prompt','--moe-slot-bank','16','--moe-decode-window','12',
+                          '--moe-prefill-resident','8']
+        rec,log,out=measure(args,folder,arm,cmd,initial,[path])
+        check(out==(args.fixtures/'mtp-les.a1'/'reference.out').read_bytes(),'greedy target output')
+        rows=re.findall(r'\[les\] decode #(\d+) tok=1 layers=4',log)
+        check(list(map(int,rows))==list(range(1,16)),'single token target steps '+str(rows))
+        print(now(),'four-layer target decode',len(rows),'steps, matched',flush=True)
+        return
     if arm=='qwen':
         cmd=[s.replace(str(PORT/'build/bin'),str(args.bin)) for s in qwen4.command(PORT,2,'direct')]
         cmd.insert(0,'DYLD_PRINT_LIBRARIES=1')
@@ -75,7 +93,7 @@ if __name__=='__main__':
     p.add_argument('build',type=Path)
     p.add_argument('revision')
     p.add_argument('fixtures',type=Path)
-    p.add_argument('--tasks',nargs='+',default=['split','widths','bank','plain','target','qwen','les','official'])
+    p.add_argument('--tasks',nargs='+',default=['split','widths','bank','single','plain','target','qwen','les','official'])
     args=p.parse_args()
     args.bin=args.build/'build/bin'
     src=args.build/'src'
@@ -94,5 +112,5 @@ if __name__=='__main__':
     jobs=[]
     for mode in args.tasks:
         real=mode in ('qwen','les','official')
-        jobs.append((mode,30 if real else 10,normal if real else spec,(mode,)))
+        jobs.append((mode,30 if real else 10,normal if real or mode=='single' else spec,(mode,)))
     guarded(args,jobs)
