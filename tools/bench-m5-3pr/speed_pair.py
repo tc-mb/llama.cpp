@@ -124,7 +124,8 @@ def command(args,folder,arm,port):
     if arm == 'les':
         env += ['LLAMA_MOE_F_NOCACHE=1','LLAMA_MOE_IO_PRIORITY=1','LLAMA_MOE_ADAPT_READ=1',
                 'LLAMA_MOE_RETAIN_REUSE=1','LLAMA_MOE_LAYER_WINDOWS='+','.join(f'{i}:{w}' for i,w in enumerate(args.entry['widths']))]
-        flags = ['--moe-slot-bank','256','--moe-decode-window','39','--moe-prefill-resident','32']
+        flags = ['--moe-slot-bank',str(args.entry.get('bank',256)),
+                 '--moe-decode-window',str(min(args.entry['widths'])),'--moe-prefill-resident','32']
         if getattr(args, 'decode_mode', None):
             env.append('LLAMA_MOE_DECODE_ABLATION='+args.decode_mode)
     else:
@@ -200,7 +201,9 @@ def check_drive(samples,arm,output):
 def check_log(args,folder,arm):
     text = (folder/'server.log').read_text(errors='replace')
     root=str(args.build/arm/'build/bin')
-    for marker in ('MTL0 (Apple '+args.device+')', 'offloaded 41/41', 'libomp.dylib',root+'/libllama.',
+    layers = len(args.entry['widths'])
+    gpu = args.entry.get('gpu',41)
+    for marker in ('MTL0 (Apple '+args.device+')', f'offloaded {gpu}/{gpu}', 'libomp.dylib',root+'/libllama.',
                    root+'/libggml-metal.',root+'/libggml-cpu.', root+'/libllama-server-impl.'):
         check(marker in text, 'missing '+marker)
     check(not re.search('F_NOCACHE .*failed|failed to set F_NOCACHE|direct I/O read failed|no direct I/O for|'
@@ -209,17 +212,22 @@ def check_log(args,folder,arm):
     for k,v in [('n_ctx',8192),('n_batch',512),('n_ubatch',512)]:
         check(re.search(r'\b'+k+r'\s*=\s*'+str(v)+r'\b',text), k)
     if arm=='official':
-        for s in ('4094.18 MiB','direct I/O on (LLAMA_MOE_CACHE_DIRECT_IO)','8 threads, 32 pinned slots of 2 MiB',
-                  'populated 2252/2252 MoE cache slots','0% of the misses on the CPU'):
+        slots = args.entry.get('slots',2252)
+        mib = float(re.search(r'MoE cache size =\s*([\d.]+) MiB',text)[1])
+        check(abs(mib-args.entry['official'])<0.01,'official cache capacity')
+        for s in ('direct I/O on (LLAMA_MOE_CACHE_DIRECT_IO)','8 threads, 32 pinned slots of 2 MiB',
+                  f'populated {slots}/{slots} MoE cache slots','0% of the misses on the CPU'):
             check(s in text,'cache '+s)
         amounts=re.findall(r'llama_moe_cache: direct I/O: ([\d.]+) MiB read',text)
         info=re.findall(r'ubatch <= 8: hits = (\d+), misses = (\d+) \(0 on the CPU\), hit rate = ([\d.]+)%',text)
         check(amounts and float(amounts[-1])>0 and info, 'incomplete cache counters')
         a,b,h=info[-1]
-        return dict(mib=4094.18,hits=int(a),misses=int(b),hit_pct=float(h),read_mib=float(amounts[-1]))
-    budget_marker = '4093.17 MiB planned' if getattr(args, 'decode_mode', None) else '4093.17 MiB resident'
-    for s in ('bypass (F_NOCACHE=1)','pack_layers=40/40 bank=256','preadv=on',budget_marker,
-              'lookahead-prefetch: on depth=8 read=8 window=on','40 layers bound decode tensors','per-layer widths on'):
+        return dict(mib=mib,hits=int(a),misses=int(b),hit_pct=float(h),read_mib=float(amounts[-1]))
+    bank = args.entry.get('bank',256)
+    planned = getattr(args,'multi',False) or getattr(args,'decode_mode',None)
+    budget_marker = f"{args.entry['les']:.2f} MiB " + ('planned' if planned else 'resident')
+    for s in ('bypass (F_NOCACHE=1)',f'pack_layers={layers}/{layers} bank={bank}','preadv=on',budget_marker,
+              'lookahead-prefetch: on depth=8 read=8 window=on',f'{layers} layers bound decode tensors','per-layer widths on'):
         check(s in text,'LES '+s)
     info=re.findall(r'lookahead-prefetch: armed=[^\n]+',text)
     total=re.findall(r'total\[final\]: miss=(\d+) bytes=([\d.]+) MiB pread=(\d+)ms',text)
@@ -228,7 +236,7 @@ def check_log(args,folder,arm):
     check(info and total,'incomplete LES statistics')
     counters={k:int(v) for k,v in re.findall(r'(\w+)=(\d+)',info[-1])}
     check(counters['published']>=counters['pf_used']>0,'no prefetch consumption')
-    return dict(mib=4093.17,read_mib=float(total[-1][1]),**counters)
+    return dict(mib=round(args.entry['les'],2),read_mib=float(total[-1][1]),**counters)
 
 
 def stop_server(proc):
@@ -318,7 +326,7 @@ def launch(args,folder,arm,sample,initial):
     check(proc.returncode==0, f'server exit {proc.returncode}')
     perf=(folder/'time').read_text()
     peak,rss=[int(re.search(r'(\d+)\s+'+s,perf)[1])/2**20 for s in ('peak memory footprint','maximum resident set size')]
-    if peak>8192 or int(re.search(r'(\d+)\s+swaps\b',perf)[1]):
+    if peak>getattr(args,'peak_limit',8192) or int(re.search(r'(\d+)\s+swaps\b',perf)[1]):
         raise bench.MemoryStop(f'process memory limit or swap, footprint {peak:.1f}')
     stats=check_log(args,folder,arm)
     post=bench.cache_action(args,'inspect')
@@ -342,8 +350,8 @@ def compare_results(a,b):
             for x,y in zip(a['turns'],b['turns'])]
 
 
-def run(args):
-    order,samples=verify(args)
+def run(args, verify_run=verify):
+    order,samples=verify_run(args)
     if args.check_only:
         return
     due=int((args.output/'verified').read_text())+600
@@ -373,6 +381,8 @@ def run(args):
                     delay=0
                 due=b['end']+delay+(900 if b['drive']['slow'] and delay else 0)
                 put(folder/'complete.json',dict(sample=sid,order=arms,comparison=same,due=due))
+                if hasattr(args,'report'):
+                    args.report(args)
                 log('COMPLETE',i+1,'/ 33',cat,'same outputs',sum(t['output'] for t in same),'/',len(same))
                 break
             except bench.MemoryStop as exc:
