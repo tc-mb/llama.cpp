@@ -27,7 +27,7 @@ def paths(run, name):
     return source, run/(name+'-les.gguf')
 
 
-def budget(model):
+def budget(model, cache_mib=4096):
     from gguf import GGUFReader
     gguf = GGUFReader(model)
     fields = gguf.fields
@@ -47,7 +47,7 @@ def budget(model):
         for p in group['tensors']:
             sizes[p['tensor_family'],p['type'],tuple(p['ne'])] = p['bytes_per_expert']
     # One shared prefill bank per compatible projection. Distribute leftover slots over layers.
-    available = 4096*2**20 - bank*sum(sizes.values())
+    available = cache_mib*2**20 - bank*sum(sizes.values())
     base, remainder = divmod(available, sum(strides))
     extra = round(len(layers)*remainder / sum(strides))
     width = base - 8
@@ -56,12 +56,12 @@ def budget(model):
     return bank, windows
 
 
-def command(run, k, original, packed, bank, widths, prompt, steps):
+def command(run, k, original, packed, bank, widths, prompt, steps, cache_mib=4096):
     bindir = run/('build-'+k)/'bin'
     env = [f'DYLD_LIBRARY_PATH={bindir}:{Path.home()}/.local/libomp/lib','GGML_METAL_SHARED_BUFFERS_ENABLE=1']
     if k == 'official':
         env += ['LLAMA_MOE_CACHE_DIRECT_IO=1']
-        flags = ['-m',original,'-cmoe','-lm','mmap','--moe-cache-mib','4096','--moe-cache-cpu-share','0','--moe-cache-host-mib','0']
+        flags = ['-m',original,'-cmoe','-lm','mmap','--moe-cache-mib',str(cache_mib),'--moe-cache-cpu-share','0','--moe-cache-host-mib','0']
     else:
         env += ['LLAMA_MOE_F_NOCACHE=1','LLAMA_MOE_IO_PRIORITY=1','LLAMA_MOE_ADAPT_READ=1','LLAMA_MOE_RETAIN_REUSE=1',
                 'LLAMA_MOE_LAYER_WINDOWS='+','.join(f'{i}:{w}' for i,w in enumerate(widths))]

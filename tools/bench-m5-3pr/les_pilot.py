@@ -61,6 +61,7 @@ def main():
     p.add_argument('--models',nargs='+',choices=MODELS,required=True)
     p.add_argument('--prompts',nargs='+',choices=PROMPTS,default=PROMPTS)
     p.add_argument('--qwen4-peak-mib',type=int,default=8192,choices=[8192,10240])
+    p.add_argument('--cache-mib',type=int,default=4096)
     a = p.parse_args()
     build, out = a.build.resolve(), a.out.resolve()
     check(build.parent==out.parent==ROOT and not any(out.iterdir()), 'fresh output')
@@ -78,10 +79,10 @@ def main():
         orig, packed = paths(build,model)
         files = sorted(orig.parent.glob('*.gguf')) if model=='qwen4' else [orig]
         check(len(files)==(3 if model=='qwen4' else 1) and files[0]==orig,'shards')
-        configs[model] = (orig,packed,*budget(packed),files+[packed])
+        configs[model] = (orig,packed,*budget(packed, a.cache_mib),files+[packed])
     initial = bench.stable()
     meta = dict(upstream=UPSTREAM,les=REV,runner=read('git','rev-parse','HEAD'),initial=initial,
-                models=a.models,prompts=a.prompts,qwen4_limit=a.qwen4_peak_mib)
+                models=a.models,prompts=a.prompts,cache_mib=a.cache_mib,qwen4_limit=a.qwen4_peak_mib)
     (out/'setup.json').write_text(json.dumps(meta,indent=2)+'\n')
     last = None
     for name in a.prompts:
@@ -104,7 +105,7 @@ def main():
                             time.sleep(35 if last=='long_4k' else 15)
                         bench.guard(bench.memory(),initial)
                         state = clear(helper, files)
-                        cmd = command(build,arm,orig,packed,bank,widths,prompt,128)
+                        cmd = command(build,arm,orig,packed,bank,widths,prompt,128,a.cache_mib)
                         rec = bench.measure(folder,arm,list(map(str,cmd)),initial,
                                             dict(model=model,case=name,pre=state,limit=cap),limit=cap)
                         bench.guard(bench.memory(),initial)
@@ -120,7 +121,7 @@ def main():
             base,les = rows['official'],rows['src']
             check(base['pp_n']==les['pp_n'],'different tokenization')
             same = (folder/'official.out').read_bytes()==(folder/'src.out').read_bytes()
-            pair = dict(model=model,case=name,match=same,**rows)
+            pair = dict(model=model,case=name,cache_mib=a.cache_mib,match=same,**rows)
             with (out/'pairs.jsonl').open('a') as f:
                 print(json.dumps(pair),file=f)
             print(now(),model,name,'matched',same,'decode %.3fx' % (les['tg']/base['tg']),flush=True)
