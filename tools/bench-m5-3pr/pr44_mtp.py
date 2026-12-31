@@ -90,10 +90,7 @@ if __name__=='__main__':
     fixture=args.fixtures/'prepare.a1'
     for name,value in json.loads((fixture/'fixtures.json').read_text()).items():
         check(sha(fixture/name)==value,'fixture changed')
-    setup(args)
-    record=json.loads((args.output/'metadata.json').read_text())
-    record.update(reference=BASE,product=args.revision,build=str(args.build),fixtures=str(args.fixtures))
-    dump(args.output/'metadata.json',record)
+    setup(args,reference=BASE,build=str(args.build),fixtures=str(args.fixtures))
     jobs=[]
     for mode in args.tasks:
         real=mode in ('qwen','les','official')

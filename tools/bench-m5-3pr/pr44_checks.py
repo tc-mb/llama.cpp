@@ -19,7 +19,7 @@ PORT = ROOT/'qwen4-pr44.flFvIPrg'
 WINDOWS = 'LLAMA_MOE_LAYER_WINDOWS='+','.join(f'{i}:{w}' for i,w in enumerate(ENTRY['widths']))
 
 
-def setup(args):
+def setup(args, **metadata):
     check(Path.cwd() == ROOT/'mc3-bench' and args.output.resolve().parent == ROOT, 'directory')
     check(BASE == CANDIDATE == qwen4.validate(PORT), 'source')
     args.models, args.inputs = ROOT/'models', ROOT/'les-inputs-20261228'
@@ -29,8 +29,8 @@ def setup(args):
     check(sha(args.inputs/'manifest.json') == MANIFEST, 'input manifest')
     args.manifest = json.loads((args.inputs/'manifest.json').read_text())
     subprocess.run(['cc','-O2','-Wall','-Werror',str(SUPPORT/'cache-pages.c'),'-o',str(args.helper)],check=True)
-    dump(args.output/'metadata.json',dict(runner=read('git','rev-parse','HEAD'), product=BASE,
-                                        files=args.files, time=now()))
+    dump(args.output/'metadata.json',dict(runner=read('git','rev-parse','HEAD'), product=getattr(args,'revision',BASE),
+                                        files=args.files, time=now(), **metadata))
 
 
 def env(binary):
