@@ -237,7 +237,7 @@ def trace_drive(folder, label):
         check(len(samples) >= 3 and samples[-1]['ticks'] > samples[0]['ticks'], 'missing SSD samples')
 
 
-def launch(args, folder, case, r, label, initial, standard_les=False):
+def launch(args, folder, case, r, label, initial, standard_les=False, bin_dir=None):
     arm, _, mode = label.partition('-')
     mmap = mode == 'mmap'
     root = args.buffered if mode == 'buffered' else (args.coverage or args.build)
@@ -247,7 +247,8 @@ def launch(args, folder, case, r, label, initial, standard_les=False):
         root = args.les_update
     les = arm.startswith('les')
     entry = ENTRY
-    bin_dir = root/('les' if args.les_update else 'official' if arm == 'plain' else arm)/'build/bin'
+    if bin_dir is None:
+        bin_dir = root/('les' if args.les_update else 'official' if arm == 'plain' else arm)/'build/bin'
     exe = bin_dir/'llama-completion'
     model = args.models/(bench.PACKED if (les and not standard_les) or arm == 'packed' else bench.ORIGINAL)
     prompt = args.inputs/(case+'.txt')
