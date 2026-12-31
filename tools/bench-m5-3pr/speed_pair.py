@@ -125,6 +125,8 @@ def command(args,folder,arm,port):
         env += ['LLAMA_MOE_F_NOCACHE=1','LLAMA_MOE_IO_PRIORITY=1','LLAMA_MOE_ADAPT_READ=1',
                 'LLAMA_MOE_RETAIN_REUSE=1','LLAMA_MOE_LAYER_WINDOWS='+','.join(f'{i}:{w}' for i,w in enumerate(args.entry['widths']))]
         flags = ['--moe-slot-bank','256','--moe-decode-window','39','--moe-prefill-resident','32']
+        if getattr(args, 'decode_mode', None):
+            env.append('LLAMA_MOE_DECODE_ABLATION='+args.decode_mode)
     else:
         env += ['LLAMA_MOE_CACHE_DIRECT_IO=1']
         flags = ['-cmoe','-lm','mmap','--moe-cache-mib','4096','--moe-cache-cpu-share','0','--moe-cache-host-mib','0']
@@ -215,11 +217,14 @@ def check_log(args,folder,arm):
         check(amounts and float(amounts[-1])>0 and info, 'incomplete cache counters')
         a,b,h=info[-1]
         return dict(mib=4094.18,hits=int(a),misses=int(b),hit_pct=float(h),read_mib=float(amounts[-1]))
-    for s in ('bypass (F_NOCACHE=1)','pack_layers=40/40 bank=256','preadv=on','4093.17 MiB resident',
+    budget_marker = '4093.17 MiB planned' if getattr(args, 'decode_mode', None) else '4093.17 MiB resident'
+    for s in ('bypass (F_NOCACHE=1)','pack_layers=40/40 bank=256','preadv=on',budget_marker,
               'lookahead-prefetch: on depth=8 read=8 window=on','40 layers bound decode tensors','per-layer widths on'):
         check(s in text,'LES '+s)
     info=re.findall(r'lookahead-prefetch: armed=[^\n]+',text)
     total=re.findall(r'total\[final\]: miss=(\d+) bytes=([\d.]+) MiB pread=(\d+)ms',text)
+    if getattr(args, 'decode_mode', None):
+        return args.ablation_stats(args, text, info, total)
     check(info and total,'incomplete LES statistics')
     counters={k:int(v) for k,v in re.findall(r'(\w+)=(\d+)',info[-1])}
     check(counters['published']>=counters['pf_used']>0,'no prefetch consumption')
