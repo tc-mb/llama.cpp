@@ -136,7 +136,10 @@ static void check_adapter(llama_model * model, const char * path, const char * i
         ggml_context_ptr ctx(ggml_init({48u<<20, nullptr, false}));
         gguf_context_ptr file(gguf_init_empty());
         gguf_set_val_str(file.get(), "general.type", "adapter");
-        gguf_set_val_str(file.get(), "general.architecture", "qwen35moe");
+        char arch[64];
+        const int len = llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch));
+        require(len > 0 && len < int(sizeof(arch)), "architecture");
+        gguf_set_val_str(file.get(), "general.architecture", arch);
         gguf_set_val_str(file.get(), "adapter.type", "lora");
         gguf_set_val_f32(file.get(), "adapter.lora.alpha", 8.f);
         auto * a = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, w->ne[0], 8, w->ne[2]);
@@ -177,6 +180,45 @@ static void check_adapter(llama_model * model, const char * path, const char * i
         require(change > 0, "adapter had no effect");
     }
     llama_adapter_lora_free(lora);
+}
+
+// Run the same adapter with regular logical weights and with LES slots.
+static void replay_adapter(char ** args) {
+    model_ptr model(nullptr, llama_model_free);
+    if (std::string(args[3]) == "plain") {
+        auto p = llama_model_default_params();
+        p.n_gpu_layers = 99;
+        p.load_mode = LLAMA_LOAD_MODE_MMAP;
+        model.reset(llama_model_load_from_file(args[1], p));
+    } else {
+        require(std::string(args[3]) == "les", "replay mode");
+        model = load(args[1], false);
+    }
+    require(model != nullptr, "replay load");
+    auto * adapter = llama_adapter_lora_init(model.get(), args[4]);
+    require(adapter != nullptr, "replay adapter");
+    const auto * vocab = llama_model_get_vocab(model.get());
+    const int size = llama_vocab_n_tokens(vocab);
+    std::ofstream out(args[5], std::ios::binary);
+    for (int enable : {-1, 0, 1}) {
+        auto ctx = create(model.get());
+        auto input = prompt(vocab, args[2]);
+        trace trial;
+        for (int i = 0; i < 8; ++i) {
+            if (enable == i) {
+                float scale = 1.f;
+                require(llama_set_adapters_lora(ctx.get(), &adapter, 1, &scale) == 0, "enable adapter");
+            }
+            step(ctx.get(), size, input, trial, -1);
+            const auto & row = trial.logits.back();
+            require(std::all_of(row.begin(), row.end(), [](float v) { return std::isfinite(v); }), "invalid scores");
+            out.write(reinterpret_cast<const char *>(row.data()), size * sizeof(float));
+            printf("enable=%d step=%d token=%d vocab=%d\n", enable, i, trial.ids.back(), size);
+        }
+    }
+    out.close();
+    require(out.good(), "save scores");
+    llama_adapter_lora_free(adapter);
 }
 
 static void check_contexts(char ** args) {
@@ -222,13 +264,17 @@ static void check_contexts(char ** args) {
 }
 
 int main(int argc, char ** argv) {
-    if (argc != 5) {
+    if (argc != 5 && argc != 6) {
         return 2;
     }
     llama_backend_init();
     int result = 0;
     try {
-        check_contexts(argv);
+        if (argc == 6) {
+            replay_adapter(argv);
+        } else {
+            check_contexts(argv);
+        }
     } catch (const std::exception & e) {
         fprintf(stderr, "check failed: %s\n", e.what());
         result = 1;
