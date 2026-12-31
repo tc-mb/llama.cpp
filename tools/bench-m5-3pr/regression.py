@@ -12,6 +12,7 @@ import compare
 import matched
 from compare import ROOT, MANIFEST, SUPPORT, OLD, bench, check, dump, now, read, sha, start
 from packed_trio import HASHES
+from plain import digest as model_digest
 
 OFFICIAL = matched.BUILD/'official'
 CANDIDATE = ROOT/'lesreviewbuild.5IyJU745/les'
@@ -56,7 +57,7 @@ def setup(output, paths, order):
         args.files = bench.file_ids(args)
         check(bench.idle() and bench.memory()['pressure'] == 1, 'need idle machine')
         for name, digest in HASHES.items():
-            check(read('/usr/bin/shasum', '-a', '256', str(args.models/name)).split()[0] == digest, 'model '+name)
+            check(model_digest(args.models/name) == digest, 'model '+name)
             print(now(), name, 'OK', flush=True)
         subprocess.run(['/usr/bin/cc', '-O2', '-Wall', '-Werror', str(SUPPORT/'cache-pages.c'),
                         '-o', str(args.helper)], check=True)

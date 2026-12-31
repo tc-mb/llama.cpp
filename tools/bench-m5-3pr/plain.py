@@ -19,7 +19,7 @@ def digest(path):
     return h.hexdigest()
 
 
-def slice_model(source, target):
+def slice_model(source, target, fold_down=False):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]/'gguf-py'))
     from gguf import GGUFReader, GGUFWriter, GGUFValueType
 
@@ -42,6 +42,23 @@ def slice_model(source, target):
         subtype = field.types[-1] if kind == GGUFValueType.ARRAY else None
         writer.add_key_value(key, overrides.get(key, field.contents()), kind, sub_type=subtype)
 
+    folded = set()
+    if fold_down:
+        import numpy as np
+        from gguf import GGMLQuantizationType, dequantize
+        folded = {f'blk.{i}.ffn_down_exps.weight' for i in range(4)}
+        writer.add_prism_hadamard_version(1)
+        writer.add_prism_hadamard_transform('normalized-sylvester-walsh-hadamard')
+        writer.add_prism_hadamard_block_size(64)
+        writer.add_prism_hadamard_axis('input-last-dimension')
+        writer.add_prism_hadamard_sign_mode('identity')
+        writer.add_prism_hadamard_weight_names(sorted(folded))
+        h = np.ones((1, 1), dtype=np.float32)
+        while len(h) < 64:
+            h = np.block([[h, h], [h, -h]])
+        h /= 8
+        check(np.array_equal(h @ h, np.eye(64)), 'rotation')
+
     # The outer NumPy axis indexes experts for both the router and the three projections.
     reduced = 0
     size = 0
@@ -54,8 +71,20 @@ def slice_model(source, target):
             check(data.shape[0] == 256, 'expert axis '+tensor.name)
             data = data[:16]
             reduced += 1
+        dtype = tensor.tensor_type
+        if tensor.name in folded:
+            w = dequantize(data, dtype)
+            check(w.shape[-1] % 64 == 0, 'fold width')
+            blocks = w.reshape(-1, 64)
+            data = (blocks @ h).astype(np.float16).reshape(w.shape)
+            error = np.linalg.norm(data.reshape(-1, 64).astype(np.float32) @ h - blocks) / np.linalg.norm(w)
+            check(error < 0.001, 'fold residual')
+            print(tensor.name, 'relative residual', error)
+            dtype = GGMLQuantizationType.F16
+            folded.remove(tensor.name)
         size += data.nbytes
-        writer.add_tensor(tensor.name, data, raw_dtype=tensor.tensor_type, tensor_endianess=model.endianess)
+        writer.add_tensor(tensor.name, data, raw_dtype=dtype, tensor_endianess=model.endianess)
+    check(not folded, 'missing folded experts')
     check(reduced == 16 and size < 2 << 30, 'unexpected slice dimensions')
     writer.write_header_to_file()
     writer.write_kv_data_to_file()
