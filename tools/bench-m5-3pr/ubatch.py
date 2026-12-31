@@ -51,7 +51,8 @@ def run_one(args, folder, name, mode, case, width, initial, fixtures):
     executable = args.output/('les-ubatch-'+name)
     path = VERSIONS[name]
     binary = path/'build/bin'
-    model = args.models/(bench.PACKED if les else bench.ORIGINAL) if full else args.output/('fold.gguf' if mode == 'plain' else 'fold-les.gguf')
+    fixture_dir = getattr(args, 'fixture_dir', args.output)
+    model = args.models/(bench.PACKED if les else bench.ORIGINAL) if full else fixture_dir/('fold.gguf' if mode == 'plain' else 'fold-les.gguf')
     prompt = args.inputs/(case+'.txt')
     check(sha(prompt) == args.manifest['input'][prompt.name], 'input')
     label = name+'-'+mode

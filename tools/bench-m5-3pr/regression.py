@@ -41,9 +41,16 @@ def setup(output, paths, order):
             lock = locks.enter_context((path.parent/'active.lock').open('a'))
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             repo, revision, checksum = BUILDS[path]
+            head = read('git','-C',str(repo),'rev-parse','HEAD')
+            if path == CANDIDATE and head != revision:
+                # The archived pre-fix build and its direct successor share the source directory.
+                check(any(BUILDS[p][:2] == (repo, head) for p in paths) and
+                      read('git','-C',str(repo),'rev-parse','HEAD^') == revision, 'archive parent')
+            else:
+                check(head == revision, 'source revision')
             check(not read('git','-C',str(repo),'status','--porcelain') and
-                  read('git','-C',str(repo),'rev-parse','HEAD') == (path/'revision').read_text().strip() == revision and
-                  read('git','-C',str(repo),'rev-parse','HEAD^{tree}') == (path/'tree').read_text().strip(), 'checkout')
+                  (path/'revision').read_text().strip() == revision and
+                  read('git','-C',str(repo),'rev-parse',revision+'^{tree}') == (path/'tree').read_text().strip(), 'checkout')
             check((path.parent/'exit-code').read_text().strip() == '0' and
                   sha(path/'binaries.sha256') == checksum, 'build')
             subprocess.run(['/usr/bin/shasum', '-a', '256', '-c', 'binaries.sha256'], cwd=path, check=True)
