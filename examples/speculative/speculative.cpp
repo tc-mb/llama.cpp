@@ -55,6 +55,12 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    const auto & types = params.speculative.types;
+    if (std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != types.end()) {
+        LOG_ERR("%s: use llama-speculative-simple for MTP drafts\n", __func__);
+        return 1;
+    }
+
     if (params.speculative.draft.mparams.path.empty()) {
         LOG_ERR("%s: --model-draft is required\n", __func__);
         return 1;
@@ -89,6 +95,10 @@ int main(int argc, char ** argv) {
 
     model_tgt = llama_init_tgt->model();
     ctx_tgt   = llama_init_tgt->context();
+    if (!model_tgt || !ctx_tgt) {
+        LOG_ERR("%s: failed to initialize the target model\n", __func__);
+        return 1;
+    }
 
     // load the draft model
     params.devices = params.speculative.draft.devices;
@@ -103,13 +113,20 @@ int main(int argc, char ** argv) {
     params.cpuparams_batch.n_threads = params.speculative.draft.cpuparams_batch.n_threads;
     params.tensor_buft_overrides     = params.speculative.draft.tensor_buft_overrides;
 
-    // the MoE cache is only used by the target context
+    // The MoE cache and LES layout belong to the target model.
     params.moe_cache_size = 0;
+    params.moe_slot_bank = 0;
+    params.moe_decode_window = 0;
+    params.moe_prefill_resident = 0;
 
     auto llama_init_dft = common_init_from_params(params);
 
     model_dft = llama_init_dft->model();
     ctx_dft   = llama_init_dft->context();
+    if (!model_dft || !ctx_dft) {
+        LOG_ERR("%s: failed to initialize the draft model\n", __func__);
+        return 1;
+    }
 
     const llama_vocab * vocab_tgt = llama_model_get_vocab(model_tgt);
     const llama_vocab * vocab_dft = llama_model_get_vocab(model_dft);

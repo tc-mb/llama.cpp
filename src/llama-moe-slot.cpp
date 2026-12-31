@@ -716,7 +716,6 @@ public:
 
     // next-layer lookahead prediction / prefetch (decode only)
     lookahead_expert_prefetch lookahead;
-    ggml_tensor * lookahead_pending = nullptr;
     // layer the main path is currently processing (lets the prefetch worker skip stale
     // targets whose layer already ran)
     std::atomic<int32_t> active_layer{-1};
@@ -875,7 +874,7 @@ public:
             }
             if (promote_budget > 0) {
                 promote_budget = std::min(promote_budget, usable_min);
-                const float mib = (float) ((double) promote_budget * (double) model.moe_experts_layer_count() *
+                const float mib = (float) ((double) promote_budget * (double) n_enabled *
                                            (double) stride0 / 1024.0 / 1024.0);
                 moe_log("prefill-resident: on up to %d experts/layer written back to the decode window "
                         "(%.0f MiB memcpy per frame)",
@@ -2204,10 +2203,6 @@ int llama_moe_slot_runtime::routing_prediction_width(int64_t rows) const {
     return (int) pimpl->model.hparams.n_expert_used();
 }
 
-void llama_moe_slot_runtime::set_lookahead_pred(ggml_tensor * pred_ids) {
-    pimpl->lookahead_pending = pred_ids;
-}
-
 ggml_tensor * llama_moe_slot_runtime::build_lookahead_only(ggml_context * ctx, ggml_tensor * pred, int target_layer) {
     if (!pred || !uses_layer(target_layer) || !pimpl->lookahead.enabled) {
         return nullptr;
@@ -2219,9 +2214,8 @@ ggml_tensor * llama_moe_slot_runtime::build_slot_ids_tensor(
         ggml_context * ctx,
         ggml_tensor * expert_ids,
         int layer,
-        ggml_tensor * phase) {
-    ggml_tensor * pred = pimpl->lookahead_pending;
-    pimpl->lookahead_pending = nullptr;
+        ggml_tensor * phase,
+        ggml_tensor * pred) {
     if (pimpl->lookahead.enabled && pred) {
         return ggml_map_custom3(ctx, expert_ids, pred, phase, map_custom_lookahead, 1, &pimpl->userdata[(size_t) layer]);
     }

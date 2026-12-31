@@ -7,6 +7,7 @@
 #include <memory>
 #include <vector>
 
+struct llama_cparams;
 struct llama_model;
 class llama_moe_slot_runtime;
 struct llm_graph_context;
@@ -60,10 +61,10 @@ public:
     static bool same_layout(const ggml_tensor * a, const ggml_tensor * b);
 
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
-    // cpu_share is the share of the misses computed on the CPU instead of uploaded
-    // host_size is a host RAM tier between the cache and the model files, its misses are read into it (with direct I/O when it is on)
+    // moe_cache_cpu_share is the share of the misses computed on the CPU instead of uploaded
+    // moe_cache_host_size is a host RAM tier between the cache and the model files, its misses are read into it (with direct I/O when it is on)
     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t host_size);
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, const llama_cparams & cparams);
     ~llama_moe_cache();
 
     // Non-owning access for model-specific lookahead inputs.

@@ -51,6 +51,10 @@ int main(int argc, char ** argv) {
 
     model_tgt = llama_init_tgt->model();
     ctx_tgt   = llama_init_tgt->context();
+    if (!model_tgt || !ctx_tgt) {
+        LOG_ERR("%s: failed to initialize the target model\n", __func__);
+        return 1;
+    }
 
     const llama_vocab * vocab = llama_model_get_vocab(model_tgt);
 
@@ -67,6 +71,12 @@ int main(int argc, char ** argv) {
     }
 
     llama_context * ctx_dft = params.speculative.draft.ctx_dft;
+    const auto & types = params.speculative.types;
+    if (!ctx_dft && (params.speculative.has_dft() ||
+            std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != types.end())) {
+        LOG_ERR("%s: failed to initialize the draft context\n", __func__);
+        return 1;
+    }
 
     // check if the context supports partial sequence removal
     const bool use_ckpt_tgt = common_context_can_seq_rm(ctx_tgt) == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;

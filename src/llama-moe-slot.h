@@ -51,7 +51,7 @@ public:
     ggml_tensor * get_experts(const ggml_tensor * w, int layer, bool decode) const;
 
     // Map expert ids to slot ids and install missing experts before the matmul.
-    ggml_tensor * build_slot_ids_tensor(ggml_context * ctx, ggml_tensor * expert_ids, int layer, ggml_tensor * phase);
+    ggml_tensor * build_slot_ids_tensor(ggml_context * ctx, ggml_tensor * expert_ids, int layer, ggml_tensor * phase, ggml_tensor * pred);
 
     void process(int layer, const ggml_tensor * expert_ids, ggml_tensor * slot_ids,
                  const ggml_tensor * lookahead_pred, int32_t n_tokens_ub);
@@ -66,7 +66,6 @@ public:
     int lookahead_prefetch_depth() const;
     // 0 = do not build the prediction subgraph.
     int routing_prediction_width(int64_t rows) const;
-    void set_lookahead_pred(ggml_tensor * pred_ids);
     // Leading dense layer: hand the next layer's predicted ids to lookahead prefetch.
     ggml_tensor * build_lookahead_only(ggml_context * ctx, ggml_tensor * pred, int target_layer);
 

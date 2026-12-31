@@ -14,8 +14,8 @@ byte-identical to the input; `verify` checks exactly that.
 
 Usage
 -----
-  convert_les_gguf.py pack   --model <in.gguf> --out <out.gguf>
-  convert_les_gguf.py verify --model <in.gguf> --packed <out.gguf>
+  convert_les_gguf.py pack   --model <in.gguf> [<shard.gguf> ...] --out <out.gguf>
+  convert_les_gguf.py verify --model <in.gguf> [<shard.gguf> ...] --packed <out.gguf>
   convert_les_gguf.py probe  --packed <out.gguf>
 
 The peak memory is one layer of experts.
@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 # tools/moe/convert_les_gguf.py -> parents[2] = repository root
@@ -32,7 +33,7 @@ LLAMA_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(LLAMA_ROOT / "gguf-py"))
 
 import numpy as np  # noqa: E402
-from gguf import GGMLQuantizationType, GGUFReader, GGUFWriter  # noqa: E402
+from gguf import GGMLQuantizationType, GGUFEndian, GGUFReader, GGUFValueType, GGUFWriter, ReaderField, ReaderTensor  # noqa: E402
 
 # The routed families of one expert. The merged form (gate_up) is its own family.
 GATE_UP_FAMILY = "ffn_gate_up_exps"
@@ -64,6 +65,82 @@ class PackError(SystemExit):
     pass
 
 
+@dataclass
+class Source:
+    paths: list[Path]
+    fields: dict[str, ReaderField]
+    tensors: list[ReaderTensor]
+    endianess: GGUFEndian
+
+
+def read_little_endian(path: Path) -> GGUFReader:
+    reader = GGUFReader(path)
+    # The I8 carrier preserves the raw bytes of each quantized block.
+    if reader.endianess != GGUFEndian.LITTLE:
+        raise PackError(f"{path}: LES requires little-endian GGUF")
+    return reader
+
+
+def open_source(model_paths: list[str]) -> Source:
+    paths = []
+    for value in model_paths:
+        path = Path(value).expanduser().resolve()
+        if not path.is_file():
+            raise PackError(f"source gguf not found: {path}")
+        paths.append(path)
+
+    if len(set(paths)) != len(paths):
+        raise PackError("source gguf paths contain duplicates")
+
+    readers = [read_little_endian(path) for path in paths]
+    if len(readers) > 1 or "split.count" in readers[0].fields or "split.no" in readers[0].fields:
+        for path, reader in zip(paths, readers):
+            count = reader.fields.get("split.count")
+            if count is None:
+                raise PackError(f"{path}: missing split.count")
+            expected = count.contents()
+            if expected != len(readers):
+                raise PackError(f"{path}: shard count mismatch (split.count={expected}, supplied={len(readers)})")
+            if "split.no" not in reader.fields:
+                raise PackError(f"{path}: missing split.no")
+        shards = sorted(zip(paths, readers), key=lambda pair: pair[1].fields["split.no"].contents())
+        if any(reader.fields["split.no"].contents() != i for i, (_, reader) in enumerate(shards)):
+            raise PackError("source shards are not one complete split set")
+        paths = [path for path, _ in shards]
+        readers = [reader for _, reader in shards]
+
+    fields = readers[0].fields
+    arch_field = fields.get("general.architecture")
+    if arch_field is None or arch_field.types != [GGUFValueType.STRING]:
+        raise PackError("source general.architecture must be a string")
+    arch = arch_field.contents()
+    keys = ["general.architecture", f"{arch}.expert_count", f"{arch}.expert_used_count",
+            f"{arch}.block_count", f"{arch}.embedding_length", f"{arch}.expert_feed_forward_length"]
+    for path, reader in zip(paths[1:], readers[1:]):
+        for key in keys:
+            field = reader.fields.get(key)
+            if field is not None and (key not in fields or field.types != fields[key].types
+                                      or field.contents() != fields[key].contents()):
+                raise PackError(f"{path}: {key} differs from the first source shard")
+
+    tensors = []
+    seen = set()
+    for reader in readers:
+        for tensor in reader.tensors:
+            if tensor.name in seen:
+                raise PackError(f"duplicate tensor across source shards: {tensor.name}")
+            seen.add(tensor.name)
+            tensors.append(tensor)
+
+    for path, reader in zip(paths, readers):
+        split_tensors = reader.fields.get("split.tensors.count")
+        if split_tensors is not None and (split_tensors.types != [GGUFValueType.INT32]
+                                          or len(tensors) != split_tensors.contents()):
+            raise PackError(f"{path}: split.tensors.count={split_tensors.contents()}, found {len(tensors)} tensors")
+
+    return Source(paths, fields, tensors, readers[0].endianess)
+
+
 # ---------------------------------------------------------------------------------------------
 # Reading the source
 # ---------------------------------------------------------------------------------------------
@@ -79,12 +156,9 @@ def family_of(tensor_name: str) -> tuple[int, str] | None:
     return int(layer_text), family
 
 
-def scan(source: GGUFReader) -> tuple[dict[int, list], list, str, int, int]:
+def scan(source: Source) -> tuple[dict[int, list], list, str, int, int]:
     """Split the model into resident tensors and the routed families of each layer."""
-    arch_field = source.fields.get("general.architecture")
-    if arch_field is None:
-        raise PackError("source gguf has no general.architecture")
-    arch = str(arch_field.contents())
+    arch = str(source.fields["general.architecture"].contents())
 
     experts: dict[int, list] = {}
     resident = []
@@ -107,7 +181,7 @@ def scan(source: GGUFReader) -> tuple[dict[int, list], list, str, int, int]:
     for layer, families in experts.items():
         for family, tensor in families:
             shape = [int(v) for v in tensor.shape]
-            if len(shape) < 3:
+            if len(shape) != 3 or min(shape) <= 0:
                 raise PackError(f"'{tensor.name}' has shape {shape}, expected an expert axis")
             if n_expert is None:
                 n_expert = shape[-1]
@@ -137,8 +211,13 @@ def scan(source: GGUFReader) -> tuple[dict[int, list], list, str, int, int]:
                 raise PackError(
                     f"'{tensor.name}': {per_expert} bytes per expert is not a multiple of {TENSOR_ALIGN}")
 
+    count_field = source.fields.get(f"{arch}.expert_count")
+    if count_field is not None and (count_field.types != [GGUFValueType.UINT32] or count_field.contents() != n_expert):
+        raise PackError(f"expected {arch}.expert_count={n_expert} from the expert tensors")
     used_field = source.fields.get(f"{arch}.expert_used_count")
-    n_expert_used = int(used_field.contents()) if used_field is not None else 0
+    if used_field is None or used_field.types != [GGUFValueType.UINT32] or not 1 <= used_field.contents() <= n_expert:
+        raise PackError(f"expected {arch}.expert_used_count in [1, {n_expert}]")
+    n_expert_used = int(used_field.contents())
 
     return experts, resident, arch, int(n_expert), n_expert_used
 
@@ -182,16 +261,19 @@ def build_layout(experts: dict[int, list], n_expert: int, n_expert_used: int) ->
     for layer in sorted(experts):
         families = layer_layout(experts[layer])
         stride = sum(per_expert for _, _, _, per_expert in families)
-        by_family = {family: tensor for family, tensor, _, _ in families}
+        by_family = dict(experts[layer])
+        gate = by_family[GATE_UP_FAMILY] if GATE_UP_FAMILY in by_family else by_family["ffn_gate_exps"]
+        n_embd, n_ff_exp = map(int, gate.shape[:2])
         if GATE_UP_FAMILY in by_family:
-            gate_up = [int(v) for v in by_family[GATE_UP_FAMILY].shape]
-            if len(gate_up) < 2 or gate_up[1] % 2:
-                raise PackError(
-                    f"layer {layer}: {GATE_UP_FAMILY} shape {gate_up} is not a fused gate/up width")
-            n_ff_exp = gate_up[1] // 2
-        else:
-            gate = [int(v) for v in by_family["ffn_gate_exps"].shape]
-            n_ff_exp = gate[1] if len(gate) > 1 else 0
+            if n_ff_exp % 2:
+                raise PackError(f"'{gate.name}' merged gate/up dimension is not even")
+            n_ff_exp //= 2
+        for name, tensor in by_family.items():
+            if tensor is gate:
+                continue
+            expected = (n_ff_exp, n_embd) if name == "ffn_down_exps" else (n_embd, n_ff_exp)
+            if tuple(tensor.shape[:2]) != expected:
+                raise PackError(f"'{tensor.name}' has shape {tensor.shape[:2]}, expected {expected}")
         layers.append({
             "layer": layer,
             "n_expert": n_expert,
@@ -303,28 +385,28 @@ def check_layout(layout: dict, tensors: dict | None) -> None:
 
 
 def pack(args: argparse.Namespace) -> int:
-    src = Path(args.model).expanduser().resolve()
     out = Path(args.out).expanduser().resolve()
-    if not src.exists():
-        raise PackError(f"source gguf not found: {src}")
     if out.exists() and not args.force:
         raise PackError(f"output exists: {out} (pass --force to overwrite)")
 
-    source = GGUFReader(src)
+    source = open_source(args.model)
+    if out.exists() and any(out.samefile(path) for path in source.paths):
+        raise PackError(f"output cannot overwrite a source shard: {out}")
     experts, resident, arch, n_expert, n_expert_used = scan(source)
     layout = build_layout(experts, n_expert, n_expert_used)
     check_layout(layout, None)
 
-    writer = GGUFWriter(out, arch, use_temp_file=True)
+    writer = GGUFWriter(out, arch)
     writer.add_custom_alignment(REGION_ALIGN)
 
-    from gguf import GGUFValueType
+    if f"{arch}.expert_count" not in source.fields:
+        writer.add_uint32(f"{arch}.expert_count", n_expert)
 
     scrubbed = []
     for name, field in source.fields.items():
         if name == "general.architecture" or name.startswith("GGUF."):
             continue
-        if name == "general.alignment" or name.startswith("les.moe."):
+        if name == "general.alignment" or name.startswith("les.moe.") or name.startswith("split."):
             continue
         if any(name.startswith(p) for p in SCRUB_PREFIXES):
             scrubbed.append(name)
@@ -340,24 +422,25 @@ def pack(args: argparse.Namespace) -> int:
     writer.add_array("les.moe.requires", REQUIRES)
     writer.add_string("les.moe.layout", json.dumps(layout, separators=(",", ":")))
 
-    # Resident tensors first: the load-time prefetch bound is the first expert region.
+    # Declare the layout first so the weights can be streamed straight to the output.
     for tensor in resident:
-        writer.add_tensor(tensor.name, tensor.data, raw_shape=tensor.data.shape,
-                          raw_dtype=tensor.tensor_type, tensor_endianess=source.endianess)
+        writer.add_tensor_info(tensor.name, tensor.data.shape, tensor.data.dtype, tensor.n_bytes, tensor.tensor_type)
 
     total_expert_bytes = 0
-    for layer_entry in layout["layers"]:
-        layer = layer_entry["layer"]
-        group = layer_entry["groups"][0]
-        block = interleave(layer_layout(experts[layer]), n_expert)
-        total_expert_bytes += block.nbytes
-        writer.add_tensor(group["tensor_name"], block.reshape(n_expert, 1, 1, group["expert_stride"]),
-                          raw_shape=(n_expert, 1, 1, group["expert_stride"]),
-                          raw_dtype=GGMLQuantizationType.I8)
+    for layer in layout["layers"]:
+        group = layer["groups"][0]
+        shape = (n_expert, 1, 1, group["expert_stride"])
+        size = n_expert * group["expert_stride"]
+        writer.add_tensor_info(group["tensor_name"], shape, np.dtype(np.uint8), size, GGMLQuantizationType.I8)
+        total_expert_bytes += size
 
     writer.write_header_to_file()
     writer.write_kv_data_to_file()
-    writer.write_tensors_to_file()
+    writer.write_ti_data_to_file()
+    for tensor in resident:
+        writer.write_tensor_data(tensor.data, tensor_endianess=source.endianess)
+    for layer in layout["layers"]:
+        writer.write_tensor_data(interleave(layer_layout(experts[layer["layer"]]), n_expert))
     writer.close()
 
     print(f"arch={arch}  resident_tensors={len(resident)}  layers={len(layout['layers'])}")
@@ -370,25 +453,66 @@ def pack(args: argparse.Namespace) -> int:
 # verify / probe
 # ---------------------------------------------------------------------------------------------
 
+def first_different_byte(a: np.ndarray, b: np.ndarray) -> int | None:
+    # Qwen4's per-layer embedding can exceed 10 GiB. Bound the comparison buffer.
+    chunk = 16 * 1024 * 1024
+    a = np.asarray(a).view(np.uint8).reshape(-1)
+    b = np.asarray(b).view(np.uint8).reshape(-1)
+    size = min(a.size, b.size)
+    diff = np.empty(min(chunk, size), dtype=np.bool_)
+    for start in range(0, size, chunk):
+        end = min(start + chunk, size)
+        block = diff[:end - start]
+        np.not_equal(a[start:end], b[start:end], out=block)
+        if block.any():
+            return start + int(block.argmax())
+    return None if a.size == b.size else size
+
+
 def verify(args: argparse.Namespace) -> int:
     """Byte-compare: resident tensors against the source, each expert region against its interleave."""
-    src = Path(args.model).expanduser().resolve()
     packed_path = Path(args.packed).expanduser().resolve()
 
-    source = GGUFReader(src)
-    experts, resident, _, n_expert, n_expert_used = scan(source)
+    source = open_source(args.model)
+    experts, resident, arch, n_expert, n_expert_used = scan(source)
 
-    packed = GGUFReader(packed_path)
+    packed = read_little_endian(packed_path)
+    split_fields = sorted(name for name in packed.fields if name.startswith("split."))
+    if split_fields:
+        raise PackError(f"packed file still declares split metadata: {', '.join(split_fields)}")
     by_name = {t.name: t for t in packed.tensors}
 
+    metadata = {
+        "general.architecture": ([GGUFValueType.STRING], arch),
+        "general.alignment": ([GGUFValueType.UINT32], REGION_ALIGN),
+        f"{arch}.expert_count": ([GGUFValueType.UINT32], n_expert),
+        f"{arch}.expert_used_count": ([GGUFValueType.UINT32], n_expert_used),
+        "les.moe.version": ([GGUFValueType.UINT32], LAYOUT_VERSION),
+        "les.moe.requires": ([GGUFValueType.ARRAY, GGUFValueType.STRING], REQUIRES),
+    }
+    for key, (types, value) in metadata.items():
+        field = packed.fields.get(key)
+        if field is None or field.types != types or field.contents() != value:
+            print(f"invalid packed metadata: expected {key}={value}")
+            return 1
+
     field = packed.fields.get("les.moe.layout")
-    if field is None:
-        print("packed file has no les.moe.layout")
+    if field is None or field.types != [GGUFValueType.STRING]:
+        print("missing or invalid les.moe.layout string")
         return 1
-    layout = json.loads(str(field.contents()))
     try:
+        layout = json.loads(str(field.contents()))
+        expected = build_layout(experts, n_expert, n_expert_used)
+        if not isinstance(layout, dict) or any(layout.get(k) != v for k, v in expected.items()):
+            print("packed layout differs from the source expert layout")
+            return 1
         check_layout(layout, by_name)
-    except PackError as error:
+        for layer in layout["layers"]:
+            for group in layer["groups"]:
+                carrier = by_name[group["tensor_name"]]
+                if tuple(carrier.shape) != (group["expert_stride"], 1, 1, group["expert_count"]):
+                    raise PackError(f"invalid carrier shape for {carrier.name}: {carrier.shape}")
+    except (PackError, json.JSONDecodeError) as error:
         print(f"layout invalid: {error}")
         return 1
 
@@ -401,62 +525,26 @@ def verify(args: argparse.Namespace) -> int:
             print(f"missing resident tensor: {tensor.name}")
             bad += 1
             continue
-        if other.tensor_type != tensor.tensor_type or other.n_bytes != tensor.n_bytes:
-            print(f"type/size differs: {tensor.name} {other.tensor_type.name}/{other.n_bytes} != "
-                  f"{tensor.tensor_type.name}/{tensor.n_bytes}")
+        if other.tensor_type != tensor.tensor_type or not np.array_equal(other.shape, tensor.shape):
+            print(f"type/shape differs: {tensor.name} {other.tensor_type.name}/{other.shape} != "
+                  f"{tensor.tensor_type.name}/{tensor.shape}")
             bad += 1
             continue
-        if not np.array_equal(np.asarray(tensor.data).view(np.uint8),
-                              np.asarray(other.data).view(np.uint8)):
+        if first_different_byte(tensor.data, other.data) is not None:
             print(f"bytes differ: {tensor.name}")
             bad += 1
             continue
         checked += 1
 
-    layout_layers = {int(entry["layer"]): entry for entry in layout["layers"]}
-    if set(layout_layers) != set(experts):
-        print(f"layer set differs: layout {sorted(layout_layers)} != source {sorted(experts)}")
-        bad += 1
-
     for layer_entry in layout["layers"]:
-        layer = int(layer_entry["layer"])
-        if layer not in experts:
-            print(f"layout layer {layer} is not in the source")
-            bad += 1
-            continue
+        layer = layer_entry["layer"]
         group = layer_entry["groups"][0]
-        families = layer_layout(experts[layer])
-        want_names = [family for family, _, _, _ in families]
-        have_names = [tensor["tensor_family"] for tensor in group["tensors"]]
-        if have_names != want_names:
-            print(f"layer {layer}: projection names {have_names} != {want_names}")
-            bad += 1
-        by_family = {tensor["tensor_family"]: tensor for tensor in group["tensors"]}
-        for family, tensor, offset, per_expert in families:
-            entry = by_family.get(family)
-            if entry is None:
-                continue
-            want_ne = [int(v) for v in tensor.shape[:2]]
-            have_ne = [int(v) for v in entry.get("ne", [])]
-            if have_ne != want_ne:
-                print(f"layer {layer} {family}: ne {have_ne} != source {want_ne}")
-                bad += 1
-            if entry.get("type") != tensor.tensor_type.name:
-                print(f"layer {layer} {family}: type {entry.get('type')} != {tensor.tensor_type.name}")
-                bad += 1
-            if int(entry["offset_in_expert"]) != offset or int(entry["bytes_per_expert"]) != per_expert:
-                print(f"layer {layer} {family}: offset/bytes "
-                      f"{entry['offset_in_expert']}/{entry['bytes_per_expert']} != {offset}/{per_expert}")
-                bad += 1
-        want_stride = sum(per_expert for _, _, _, per_expert in families)
-        if int(group["expert_stride"]) != want_stride:
-            print(f"layer {layer}: expert_stride {group['expert_stride']} != {want_stride}")
-            bad += 1
-        want = interleave(families, n_expert)
+        want = interleave(layer_layout(experts[layer]), n_expert)
         info = by_name[group["tensor_name"]]
         have = np.asarray(info.data).view(np.uint8).reshape(want.shape)
-        if not np.array_equal(want, have):
-            row = int(np.argwhere((want != have).any(axis=1))[0][0])
+        offset = first_different_byte(want, have)
+        if offset is not None:
+            row = offset // group["expert_stride"]
             print(f"{group['tensor_name']}: differs from the source interleave "
                   f"(first differing expert: {row})")
             bad += 1
@@ -474,7 +562,7 @@ def verify(args: argparse.Namespace) -> int:
 def probe(args: argparse.Namespace) -> int:
     """Header only: per-layer budget and layout summary."""
     path = Path(args.packed).expanduser().resolve()
-    reader = GGUFReader(path)
+    reader = read_little_endian(path)
 
     field = reader.fields.get("les.moe.layout")
     if field is None:
@@ -517,13 +605,14 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
 
     p_pack = commands.add_parser("pack", help="official gguf -> LES single-file gguf")
-    p_pack.add_argument("--model", required=True, help="source gguf with inline experts")
+    p_pack.add_argument("--model", required=True, nargs="+",
+                        help="one gguf, or every shard of one split gguf with inline experts")
     p_pack.add_argument("--out", required=True, help="output gguf")
     p_pack.add_argument("--force", action="store_true", help="overwrite the output")
     p_pack.set_defaults(func=pack)
 
     p_verify = commands.add_parser("verify", help="byte-compare the repack against its source")
-    p_verify.add_argument("--model", required=True)
+    p_verify.add_argument("--model", required=True, nargs="+")
     p_verify.add_argument("--packed", required=True)
     p_verify.set_defaults(func=verify)
 

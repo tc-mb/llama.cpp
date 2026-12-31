@@ -1,5 +1,6 @@
 #include "llama-moe-cache.h"
 
+#include "llama-cparams.h"
 #include "llama-ext.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -1403,9 +1404,9 @@ struct llama_moe_cache::impl {
         ggml_format_name(map, "moe_cache.slot_map-%d", il);
     }
 
-    void init_windows(const llama_model & model, const std::vector<ggml_backend_t> & backends, bool no_alloc);
+    void init_windows(const llama_model & model, const std::vector<ggml_backend_t> & backends, bool no_alloc, llama_context_type ctx_type);
 
-    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t host_size) :
+    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t host_size, llama_context_type ctx_type) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)), host_size(host_size),
             n_layer_main((int32_t) model.hparams.n_layer()) {
         if (model.moe_slot_bank_enabled()) {
@@ -1415,7 +1416,7 @@ struct llama_moe_cache::impl {
             if (host_size != 0 || cpu_share != 0.0f) {
                 throw std::invalid_argument("--moe-slot-bank requires --moe-cache-host-mib 0 and --moe-cache-cpu-share 0");
             }
-            init_windows(model, backends, no_alloc);
+            init_windows(model, backends, no_alloc, ctx_type);
             return;
         }
 
@@ -3457,13 +3458,15 @@ static ggml_backend_buffer_type_t slot_buffer_type(ggml_backend_dev_t dev) {
     return shared ? shared(dev) : nullptr;
 }
 
-void llama_moe_cache::impl::init_windows(const llama_model & model, const std::vector<ggml_backend_t> & backends, bool no_alloc) {
+void llama_moe_cache::impl::init_windows(const llama_model & model, const std::vector<ggml_backend_t> & backends, bool no_alloc, llama_context_type ctx_type) {
     const auto config = model.moe_slot_config();
     const int32_t n_slots = config.bank_size;
     const int32_t width   = config.decode_window;
     const auto & widths   = config.layer_windows;
     std::vector<llama_moe_slot_runtime::window> windows(layers.size());
 
+    const bool split_mtp = model.hparams.n_layer_nextn > 0 && n_layer_main > 0 && model.hparams.router_layer < 0;
+    std::vector<int32_t> active;
     ctx_host = init_ctx(layers.size());
     size_t routed = 0;
     for (int32_t il = 0; il < (int32_t) layers.size(); ++il) {
@@ -3474,15 +3477,19 @@ void llama_moe_cache::impl::init_windows(const llama_model & model, const std::v
         if (!l.ffn_down_exps || (!l.ffn_gate_up_exps && (!l.ffn_gate_exps || !l.ffn_up_exps))) {
             throw std::runtime_error(format("incomplete MoE slot bindings for layer %d", il));
         }
-        // Window overrides are indexed by routed layer, excluding any leading dense layers.
-        if (width > 0) {
-            layers[il].window_width = (routed < widths.size() ? widths[routed] : width) + config.prefetch_slots;
+        // Window overrides count routed layers across the whole model, including the MTP head.
+        const size_t index = routed++;
+        if (split_mtp && (il >= n_layer_main) != (ctx_type == LLAMA_CONTEXT_TYPE_MTP)) {
+            continue;
         }
-        ++routed;
+        active.push_back(il);
+        if (width > 0) {
+            layers[il].window_width = (index < widths.size() ? widths[index] : width) + config.prefetch_slots;
+        }
         create_slot_map(il, model.hparams.n_expert);
         windows[il].slot_map = layers[il].slot_map;
     }
-    if (routed == 0) {
+    if (active.empty()) {
         throw std::runtime_error("MoE slot bank requires routed experts");
     }
 
@@ -3491,7 +3498,7 @@ void llama_moe_cache::impl::init_windows(const llama_model & model, const std::v
     int n_views = 0;
     for (auto proj : llama_layer::moe_projections) {
         const size_t first_group = groups.size();
-        for (int32_t il = 0; il < (int32_t) layers.size(); ++il) {
+        for (int32_t il : active) {
             auto * w = model.layers[il].*proj;
             if (!w) {
                 continue;
@@ -3585,8 +3592,8 @@ void llama_moe_cache::impl::init_windows(const llama_model & model, const std::v
                       : " (no decode windows)");
 }
 
-llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t host_size) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, host_size)) {
+llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, const llama_cparams & cparams) :
+    pimpl(new impl(model, no_alloc, backends, bufts, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_cache_host_size, cparams.ctx_type)) {
 }
 
 llama_moe_cache::~llama_moe_cache() = default;
@@ -3643,7 +3650,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         // The CPU op installs the selected experts before the matmuls, even on a single backend.
         llama_moe_cache_lookup lookup;
         lookup.il = il;
-        lookup.slots = runtime->build_slot_ids_tensor(ctx0, selected_experts, il, g.moe_phase);
+        lookup.slots = runtime->build_slot_ids_tensor(ctx0, selected_experts, il, g.moe_phase, g.moe_lookahead_pred);
         g.cb(lookup.slots, "ffn_moe_slots", il);
         return lookup;
     }
