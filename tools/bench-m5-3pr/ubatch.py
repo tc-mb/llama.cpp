@@ -88,7 +88,9 @@ def run_one(args, folder, name, mode, case, width, initial, fixtures):
             check('loaded 4 Hadamard-folded weight(s)' in log, 'missing transformations')
         if mode != 'plain':
             check('bypass (F_NOCACHE=1)' in log and 'pack_layers=' in log, 'LES not active')
-        rows = [(int(n),int(l)) for n,l in re.findall(r'(?:prefill|decode) #\d+ tok=(\d+) layers=(\d+)', log)]
+        # The older build sends the same line to both stderr and the logger.
+        events = re.findall(r'(prefill|decode) #(\d+) tok=(\d+) layers=(\d+)', log)
+        rows = [(int(n),int(l)) for _,_,n,l in dict.fromkeys(events)]
         result.update(loaded=True, ids=list(map(int, out[1:])), logits_sha=sha(trace), vocab=vocab, calls=calls,
                       step_rows=rows, tokens=count, width=width)
         if full:

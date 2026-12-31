@@ -53,6 +53,10 @@ static void run(char ** argv) {
     const int n_vocab = llama_vocab_n_tokens(vocab);
     std::ifstream input(argv[3], std::ios::binary);
     std::string text(std::istreambuf_iterator<char>(input), {});
+    // Match the prompt-file handling of llama-completion.
+    if (!text.empty() && text.back() == '\n') {
+        text.pop_back();
+    }
     check(!text.empty(), "prompt");
     std::vector<llama_token> tokens(cp.n_batch);
     int count = llama_tokenize(vocab, text.data(), text.size(), tokens.data(), tokens.size(), true, true);
