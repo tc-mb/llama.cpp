@@ -92,8 +92,6 @@ def open_source(model_paths: list[str]) -> Source:
     if len(set(paths)) != len(paths):
         raise PackError("source gguf paths contain duplicates")
 
-    if not paths:
-        raise PackError("no source gguf files")
     readers = [read_little_endian(path) for path in paths]
     if len(readers) > 1 or "split.count" in readers[0].fields or "split.no" in readers[0].fields:
         for path, reader in zip(paths, readers):
