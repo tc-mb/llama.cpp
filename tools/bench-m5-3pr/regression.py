@@ -106,8 +106,11 @@ if __name__ == '__main__':
     parser.add_argument('output', type=Path)
     parser.add_argument('--modes', nargs='+', choices=('official','plain'), default=['official','plain'])
     parser.add_argument('--cases', nargs='+', choices=('t8','long_4k'), default=['t8'])
+    parser.add_argument('--reverse', action='store_true', help='swap launch order within every pair, including warmup')
     opts = parser.parse_args()
     order = [(mode, *row) for mode in opts.modes
              for row in matched.schedule((mode, mode+'-updated'), opts.cases, 2)]
+    if opts.reverse:
+        order = [(mode, case, r, labels[::-1]) for mode,case,r,labels in order]
     with setup(opts.output, (OFFICIAL, CANDIDATE), order) as options:
         run(options, order)
