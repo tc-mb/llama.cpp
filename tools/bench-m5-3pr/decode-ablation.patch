@@ -1,0 +1,110 @@
+--- a/src/llama-moe-slot.cpp
++++ b/src/llama-moe-slot.cpp
+@@ -259,6 +259,7 @@
+     // (layer, expert, keep: the full prediction set of the target layer, protected from eviction)
+     using read_expert_fn = std::function<bool(int, int, const std::vector<int32_t> &)>;
+
++    char decode_mode = 'A';  // A: full, B: predict only, C: no decode prediction
+     bool enabled = false;
+     int32_t depth = 0;   // predicted ids carried by the graph / reserved slots K
+     int32_t read_n = 0;  // how many of the predicted ids to actually read (0 = predict only)
+@@ -322,6 +323,13 @@
+         if (read_n < 0 || read_n > depth) {
+             read_n = depth;
+         }
++        if (const char * mode = std::getenv("LLAMA_MOE_DECODE_ABLATION")) {
++            if (std::strlen(mode) != 1 || !std::strchr("ABC", *mode)) {
++                throw std::invalid_argument("expected decode ablation A, B or C");
++            }
++            decode_mode = *mode;
++        }
++        moe_log("decode-ablation: mode=%c", decode_mode);
+         enabled = true;
+         moe_log("lookahead-prefetch: on depth=%d read=%d window=on", (int) depth, (int) read_n);
+     }
+@@ -379,7 +387,8 @@
+         if (!enabled || layer_next < 0 || layer_next > last_moe_layer || candidates.empty()) {
+             return;
+         }
+-        if (read_n <= 0) {
++        // This queue serves decode only. Prefill still uses read_n for its own path.
++        if (decode_mode != 'A' || read_n <= 0) {
+             n_predict_only.fetch_add(1, std::memory_order_relaxed);
+             return;
+         }
+@@ -716,6 +725,9 @@
+
+     // next-layer lookahead prediction / prefetch (decode only)
+     lookahead_expert_prefetch lookahead;
++    std::atomic<uint64_t> decode_background_bytes{0};
++    uint64_t decode_demand_bytes = 0, decode_requests = 0, decode_misses = 0;
++    uint64_t decode_predictions = 0, decode_protected = 0, prefill_handoffs = 0;
+     // layer the main path is currently processing (lets the prefetch worker skip stale
+     // targets whose layer already ran)
+     std::atomic<int32_t> active_layer{-1};
+@@ -900,6 +912,12 @@
+             flush_ubatch();
+         }
+         lookahead.report();
++        moe_log("decode-ablation: requests=%llu misses=%llu demand_bytes=%llu background_bytes=%llu "
++                "predictions=%llu protected=%llu prefill_handoffs=%llu",
++                (unsigned long long) decode_requests, (unsigned long long) decode_misses,
++                (unsigned long long) decode_demand_bytes, (unsigned long long) decode_background_bytes.load(),
++                (unsigned long long) decode_predictions, (unsigned long long) decode_protected,
++                (unsigned long long) prefill_handoffs);
+         if (retain_reuse) {
+             moe_log_debug("decode-reuse: boosted=%llu", (unsigned long long) reuse_boosts);
+         }
+@@ -1204,6 +1222,7 @@
+         }
+         try {
+             read_expert_directv(st, expert, slot, /*window_mode=*/true);
++            decode_background_bytes.fetch_add(st.pack_bytes, std::memory_order_relaxed);
+         } catch (...) {
+             std::lock_guard<std::mutex> lock(st.mutex);
+             st.expert_pending_slot[(size_t) expert] = -1;
+@@ -1226,6 +1245,7 @@
+         }
+         {
+             std::lock_guard<std::mutex> lk(pred_mtx);
++            ++decode_predictions;
+             predicted[(size_t) target] = pred;
+         }
+         // Drop predictions that are already resident in the target layer's window: they need
+@@ -2045,6 +2065,11 @@
+             return;
+         }
+         const uint64_t idx = cur.n_tokens <= 1 ? n_decode_step : n_prefill_ubatch;
++        if (cur.n_tokens == 1) {
++            decode_demand_bytes += cur.bytes;
++            decode_requests += cur.unique_sum;
++            decode_misses += cur.miss_sum;
++        }
+         if (should_log_ubatch(cur.n_tokens, idx)) {
+             const double uniq = (double) cur.unique_sum / (double) cur.n_layers;
+             moe_log("%s #%llu tok=%d layers=%d unique/l=%.0f miss=%d hit=%d win=%d pack=%d/%d nth=%d "
+@@ -2182,7 +2207,7 @@
+ }
+
+ int llama_moe_slot_runtime::lookahead_prefetch_depth() const {
+-    return pimpl->lookahead.enabled ? (int) pimpl->lookahead.depth : 0;
++    return pimpl->lookahead.enabled && pimpl->lookahead.decode_mode != 'C' ? (int) pimpl->lookahead.depth : 0;
+ }
+
+ int llama_moe_slot_runtime::routing_prediction_width(int64_t rows) const {
+@@ -2384,6 +2409,7 @@
+         std::lock_guard<std::mutex> lk(p.pred_mtx);
+         auto & slot = p.predicted[(size_t) layer];
+         if (!slot.empty()) {
++            ++p.decode_protected;
+             keep.assign((size_t) p.n_expert, 0);
+             for (int32_t e : slot) {
+                 if (e >= 0 && e < p.n_expert) {
+@@ -2577,6 +2603,7 @@
+     // Cross-layer prefill prefetch: launch the read for the next layer's likely experts now
+     // (overlaps with this layer's GPU work); the next layer stops and joins it on entry.
+     if (predict_prefill) {
++        ++p.prefill_handoffs;
+         p.prefetch_next(layer + 1, n_rows, free_for_next, lookahead_pred);
+     }
+     // Prefill-resident writeback: after the prefill slots are filled, copy this frame's
