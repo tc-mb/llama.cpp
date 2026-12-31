@@ -3643,7 +3643,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         // The CPU op installs the selected experts before the matmuls, even on a single backend.
         llama_moe_cache_lookup lookup;
         lookup.il = il;
-        lookup.slots = runtime->build_slot_ids_tensor(ctx0, selected_experts, il, g.moe_phase);
+        lookup.slots = runtime->build_slot_ids_tensor(ctx0, selected_experts, il, g.moe_phase, g.moe_lookahead_pred);
         g.cb(lookup.slots, "ffn_moe_slots", il);
         return lookup;
     }

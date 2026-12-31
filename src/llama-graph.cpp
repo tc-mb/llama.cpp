@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-slot.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
@@ -2077,6 +2078,20 @@ void llm_graph_context::set_prec_mm_id(ggml_tensor * res, const ggml_tensor * w)
 
     // after the NVFP4 default, so that the policy can request a higher precision
     prec_policy.apply(res, w);
+}
+
+// Estimate the next layer's experts from this FFN input without changing the actual routing.
+ggml_tensor * llm_graph_context::build_moe_lookahead(ggml_tensor * cur, int il, int width) const {
+    if (width <= 0 || il + 1 >= n_layer || !moe_slots->uses_layer(il + 1)) {
+        return nullptr;
+    }
+
+    ggml_tensor * logits = build_lora_mm(model.layers[il + 1].ffn_gate_inp, cur);
+    cb(logits, "prefetch_router_logits", il);
+    ggml_tensor * pred = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, logits, width));
+    cb(pred, "prefetch_topk", il);
+    ggml_build_forward_expand(gf, pred);
+    return pred;
 }
 
 ggml_tensor * llm_graph_context::build_lora_mm_id(

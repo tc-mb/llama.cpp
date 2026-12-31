@@ -1213,6 +1213,7 @@ struct llm_graph_context {
     llama_moe_slot_runtime       * moe_slots;
     bool                           moe_decode_phase;
     ggml_tensor *                  moe_phase = nullptr;
+    ggml_tensor *                  moe_lookahead_pred = nullptr;
 
     const llama_hadamard * hdmd;
 
@@ -1275,6 +1276,8 @@ struct llm_graph_context {
     ggml_tensor * build_lora_mm(
               ggml_tensor * w,
               ggml_tensor * cur) const;
+
+    ggml_tensor * build_moe_lookahead(ggml_tensor * cur, int il, int width) const;
 
     // do mat_mul_id, while optionally apply lora and the weight scale
     // if slots is set, the experts are selected by slots instead of ids, from the MoE cache of layer il if cached (see llama_moe_cache::build_lookup)

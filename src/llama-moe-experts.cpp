@@ -141,8 +141,8 @@ std::unique_ptr<llama_moe_experts> llama_moe_experts::load(
         return layout;
     }
 
-    if (arch != LLM_ARCH_MINICPM5_MOE && arch != LLM_ARCH_QWEN35MOE) {
-        throw std::runtime_error("moe_slot_bank is currently implemented only for minicpm5_moe and qwen35moe");
+    if (arch != LLM_ARCH_MINICPM5_MOE && arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN4EXP) {
+        throw std::runtime_error("moe_slot_bank is currently implemented only for minicpm5_moe, qwen35moe and qwen4exp");
     }
     if (bank_size < layout->n_expert_used) {
         throw std::runtime_error("moe_slot_bank must be at least expert_used_count");
