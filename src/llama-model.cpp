@@ -2628,6 +2628,10 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
              tn.tensor == LLM_TENSOR_FFN_UP_EXPS || tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS)) {
         t = pimpl->moe_experts->create_logical(ml, pimpl->moe_meta.get(), tn.str(), ne, flags & TENSOR_NOT_REQUIRED);
     } else {
+        // A skipped MTP projection may exist only in its already consumed expert carrier.
+        if ((flags & TENSOR_SKIP) && pimpl->moe_meta && pimpl->moe_experts->find(tn.str().c_str())) {
+            flags |= TENSOR_NOT_REQUIRED;
+        }
         t = create_weight(tn, ne, flags);
     }
 
