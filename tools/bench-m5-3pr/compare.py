@@ -145,6 +145,10 @@ def validate_cache(log, arm, mmap=False, les_cached=False, standard_les=False):
                         r'MTL0_Private|use shared buffers\s*=\s*false|'
                         r'MoE host cache size =|fallback experts =|early commits =|decode-profile:', log, re.I),
           'unexpected path')
+    if arm == 'plain':
+        check(not re.search(r'MoE cache size =|MoE slot bank|moe_cache_reader:|lookahead-prefetch:|'
+                            r'pack_layers=|host experts|llama_moe_cache:', log, re.I), 'cache active')
+        return dict(mib=0, reader='default')
     if not les:
         check(not re.search(r'direct I/O read failed|disabled after a failed read|no direct I/O for|no pinned buffer for|'
                             r'direct I/O is not used|MoE cache budget is too small|lookahead-prefetch:|pack_layers=', log, re.I),
@@ -243,7 +247,7 @@ def launch(args, folder, case, r, label, initial, standard_les=False):
         root = args.les_update
     les = arm.startswith('les')
     entry = ENTRY
-    bin_dir = root/('les' if args.les_update else arm)/'build/bin'
+    bin_dir = root/('les' if args.les_update else 'official' if arm == 'plain' else arm)/'build/bin'
     exe = bin_dir/'llama-completion'
     model = args.models/(bench.PACKED if (les and not standard_les) or arm == 'packed' else bench.ORIGINAL)
     prompt = args.inputs/(case+'.txt')
@@ -257,7 +261,7 @@ def launch(args, folder, case, r, label, initial, standard_les=False):
         env = ','.join(f'{i}:{w}' for i, w in enumerate(entry['widths']))
         cmd += ['LLAMA_MOE_F_NOCACHE='+str(int(mode != 'cached')), 'LLAMA_MOE_IO_PRIORITY=1', 'LLAMA_MOE_ADAPT_READ=1',
                 'LLAMA_MOE_RETAIN_REUSE=1', 'LLAMA_MOE_LAYER_WINDOWS='+env]
-    else:
+    elif arm != 'plain':
         cmd += ['LLAMA_MOE_CACHE_DIRECT_IO=0' if mmap else 'LLAMA_MOE_CACHE_DIRECT_IO=1']
     if args.trace_4k:
         cmd.append('LLAMA_MOE_LOG_EVERY_STEP=1')
@@ -266,7 +270,7 @@ def launch(args, folder, case, r, label, initial, standard_les=False):
             '-b', '512', '-ub', '512', '-t', '4', '-tb', '4', '-ngl', '99', '--perf', '-lv', str(getattr(args, 'verbosity', 4)), '-nr']
     if les:
         cmd += ['--moe-slot-bank', '256', '--moe-decode-window', '39', '--moe-prefill-resident', '32']
-    else:
+    elif arm != 'plain':
         cmd += ['-cmoe', '-lm', 'mmap', '--moe-cache-mib', '4096',
                 '--moe-cache-cpu-share', '0', '--moe-cache-host-mib', '0']
     revision = args.pair[label] if args.pair else REVISIONS[arm]
@@ -274,7 +278,7 @@ def launch(args, folder, case, r, label, initial, standard_les=False):
                 input_hash=sha(prompt), binary=sha(exe), library=sha(bin_dir/'libllama.dylib'),
                 cpu=sha(bin_dir/'libggml-cpu.dylib'), metal=sha(bin_dir/'libggml-metal.dylib'))
     if args.cache_test or args.les_cache_test or args.pair:
-        meta['f_nocache'] = None if mmap else int(mode not in ('buffered', 'cached'))
+        meta['f_nocache'] = None if mmap or arm == 'plain' else int(mode not in ('buffered', 'cached'))
     meta['cache'] = bench.prepare_cache(args, folder, label, True, initial)
     with trace_drive(folder, label) if args.trace_4k else contextlib.nullcontext():
         result = bench.measure(folder, label, cmd, initial, meta, limit=entry['limit'])
@@ -293,11 +297,11 @@ def launch(args, folder, case, r, label, initial, standard_les=False):
     result.update(validate(log, 'combined' if arm == 'packed' else arm, case, args.openmp, mmap, mode == 'cached', standard_les))
     if args.cache_test or args.les_cache_test or args.pair:
         result.update(f_nocache=meta['f_nocache'], label=label)
-    if args.cache_test or (args.les_update and not les):
+    if args.cache_test or (args.les_update and not les and arm != 'plain'):
         check(result['mc_slots'] == 2252, 'unexpected slot count')
     if args.suite or (args.trace_4k and args.refactor_base == UNIFIED):
         check_suite(log, result, arm, case, revision)
-    result.update(case=case, arm=arm, round=r, budget=4096, limit=8192,
+    result.update(case=case, arm=arm, round=r, budget=0 if arm == 'plain' else 4096, limit=8192,
                   diagnostic=bool(args.coverage or mode=='buffered' or args.p0_control or args.trace_4k))
     dump(folder/(label+'.json'), result)
     print(now(), folder.name, label, 'pp=%.2f tg=%.2f peak=%.1f rss=%.1f allocated=%.2f' %
