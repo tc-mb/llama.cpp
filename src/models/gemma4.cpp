@@ -1,5 +1,6 @@
 #include "models.h"
 #include "llama-impl.h"
+#include "llama-moe-slot.h"
 
 void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
@@ -234,6 +235,8 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_prune_keep = nullptr;
     ggml_tensor * inp_out_ids = prune_shared ? nullptr : build_inp_out_ids();
 
+    const int prediction_width = moe_slots != nullptr ? moe_slots->routing_prediction_width(ubatch.n_tokens) : 0;
+
     for (int il = 0; il < n_layer; ++il) {
         if (prune_shared && il == (int) hparams.n_layer_kv_from_start) {
             ggml_tensor * full     = inp_attn->self_attn_mask.raw;
@@ -402,6 +405,14 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             // custom MoE logits calculation (router operates on attn_out, not cur)
             ggml_tensor * tmp = ggml_rms_norm(ctx0, attn_out, hparams.f_norm_rms_eps);
             tmp = ggml_scale(ctx0, tmp, 1.0f / sqrtf((float) n_embd));
+
+            // Reuse the normalized input, but use the next router's own scale.
+            moe_lookahead_pred = nullptr;
+            if (prediction_width > 0 && il + 1 < n_layer && model.layers[il + 1].ffn_gate_inp_s) {
+                auto * next = ggml_mul(ctx0, tmp, model.layers[il + 1].ffn_gate_inp_s);
+                moe_lookahead_pred = build_moe_lookahead(next, il, prediction_width);
+            }
+
             tmp = ggml_mul(ctx0, tmp, model.layers[il].ffn_gate_inp_s);
             ggml_tensor * logits = build_lora_mm(model.layers[il].ffn_gate_inp, tmp); // [n_expert, n_rows]
             cb(logits, "ffn_moe_logits", il);

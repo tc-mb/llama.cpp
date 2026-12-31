@@ -97,7 +97,7 @@ public:
             ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const;
 
     // weight or input scales of w on the cache device: in cache-slot order, or a copy of the per-tensor scale
-    ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind, int32_t il) const;
+    ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind, int32_t il, bool decode) const;
 
     // ggml_backend_sched copy callback, returns false if src is not a slot map
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);

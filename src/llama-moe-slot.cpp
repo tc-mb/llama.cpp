@@ -771,8 +771,8 @@ public:
             state.enabled = true;
             state.bindings = std::move(win.bindings);
             state.expert_to_slot = (int32_t *) win.slot_map->data;
-            const auto * view = state.bindings.front().window;
-            state.window_width = view ? (int32_t) view->ne[2] : 0;
+            const auto * weight = state.bindings.front().window.weight;
+            state.window_width = weight ? (int32_t) weight->ne[2] : 0;
             const int32_t capacity = std::max(n_slots, state.window_width);
             state.slot_to_expert.assign(capacity, kSlotFree);
             state.expert_pending_slot.assign((size_t) n_expert, -1);
@@ -973,8 +973,8 @@ public:
         };
         for (const auto & st : layers) {
             for (const auto & b : st.bindings) {
-                add(bank, b.prefill);
-                add(win, b.window);
+                add(bank, b.prefill.weight);
+                add(win, b.window.weight);
             }
         }
         for (const auto & a : bank) {
@@ -1544,8 +1544,11 @@ public:
         size_t nbytes = 0;
         for (int i = 0; i < n; ++i) {
             const binding & b = state.bindings[i];
-            const auto * dst = window_mode ? b.window : b.prefill;
-            iov[i].iov_base = (uint8_t *) dst->data + (size_t) slot * b.entry->bytes_per_expert;
+            const auto & dst = window_mode ? b.window : b.prefill;
+            if (dst.scale) {
+                ((float *) dst.scale->data)[slot] = b.scales[expert];
+            }
+            iov[i].iov_base = (uint8_t *) dst.weight->data + (size_t) slot * b.entry->bytes_per_expert;
             iov[i].iov_len  = b.entry->bytes_per_expert;
             nbytes += b.entry->bytes_per_expert;
         }
@@ -1620,10 +1623,13 @@ public:
     size_t copy_slot(const layer_state & st, int32_t dst_slot, int32_t src_slot, bool to_window) const {
         for (const auto & b : st.bindings) {
             const size_t nb = b.entry->bytes_per_expert;
-            auto * dst = to_window ? b.window : b.prefill;
-            auto * src = to_window ? b.prefill : b.window;
-            std::memcpy((uint8_t *) dst->data + (size_t) dst_slot * nb,
-                        (const uint8_t *) src->data + (size_t) src_slot * nb, nb);
+            const auto & dst = to_window ? b.window : b.prefill;
+            const auto & src = to_window ? b.prefill : b.window;
+            if (dst.scale) {
+                ((float *) dst.scale->data)[dst_slot] = ((const float *) src.scale->data)[src_slot];
+            }
+            std::memcpy((uint8_t *) dst.weight->data + (size_t) dst_slot * nb,
+                        (const uint8_t *) src.weight->data + (size_t) src_slot * nb, nb);
         }
         return st.pack_bytes;
     }
@@ -2153,9 +2159,9 @@ bool llama_moe_slot_runtime::uses_layer(int layer) const {
     return layer >= 0 && layer < (int) pimpl->layers.size() && pimpl->layers[(size_t) layer].enabled;
 }
 
-ggml_tensor * llama_moe_slot_runtime::get_experts(const ggml_tensor * w, int layer, bool decode) const {
+llama_moe_slot_runtime::view llama_moe_slot_runtime::get_view(const ggml_tensor * w, int layer, bool decode) const {
     if (!w) {
-        return nullptr;
+        return {};
     }
     for (const auto & b : pimpl->layers.at(layer).bindings) {
         if (b.weight == w) {

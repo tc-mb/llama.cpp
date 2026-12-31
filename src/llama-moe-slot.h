@@ -25,11 +25,17 @@ struct llama_moe_slot_config {
 // LES MoE slot runtime: install packed expert bytes into host-addressable slot tensors.
 class llama_moe_slot_runtime {
 public:
+    struct view {
+        ggml_tensor * weight;
+        ggml_tensor * scale;
+    };
+
     struct binding {
         const ggml_tensor * weight;
-        ggml_tensor * prefill;
-        ggml_tensor * window;
+        view prefill;
+        view window;
         const llama_moe_experts_entry * entry;
+        std::vector<float> scales;
     };
 
     // The cache owns the tensors and the host slot map. Only the installer updates the map.
@@ -48,7 +54,7 @@ public:
     bool uses_layer(int layer) const;
 
     // Prefill or decode view used by both the installer and the expert matmul.
-    ggml_tensor * get_experts(const ggml_tensor * w, int layer, bool decode) const;
+    view get_view(const ggml_tensor * w, int layer, bool decode) const;
 
     // Map expert ids to slot ids and install missing experts before the matmul.
     ggml_tensor * build_slot_ids_tensor(ggml_context * ctx, ggml_tensor * expert_ids, int layer, ggml_tensor * phase, ggml_tensor * pred);

@@ -2044,7 +2044,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             for (const auto & layer : layers) {
                 for (auto proj : llama_layer::moe_projections) {
                     const ggml_tensor * w = layer.*proj;
-                    if (w && (w_scales.get(w) || w_scales.get_input(w))) {
+                    if (!w) {
+                        continue;
+                    }
+                    const auto * s = w_scales.get(w);
+                    if (w_scales.get_input(w) || (s && (!ggml_is_vector(s) || s->ne[0] != w->ne[2]))) {
                         throw std::runtime_error(format("LES slot bank does not support expert scale '%s'", w->name));
                     }
                 }

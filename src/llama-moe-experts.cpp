@@ -89,9 +89,9 @@ std::unique_ptr<llama_moe_experts> llama_moe_experts::load(
         }
         return nullptr;
     }
-    if (bank_size <= 0 && arch != LLM_ARCH_MINICPM5_MOE && arch != LLM_ARCH_QWEN4EXP) {
+    if (bank_size <= 0 && arch != LLM_ARCH_MINICPM5_MOE && arch != LLM_ARCH_QWEN4EXP && arch != LLM_ARCH_GEMMA4) {
         throw std::runtime_error(
-            "an LES expert layout without a slot bank is currently supported only for minicpm5_moe and qwen4exp");
+            "an LES expert layout without a slot bank is currently supported only for minicpm5_moe, qwen4exp and gemma4");
     }
 
     les_check_requires(gctx);
@@ -141,8 +141,8 @@ std::unique_ptr<llama_moe_experts> llama_moe_experts::load(
         return layout;
     }
 
-    if (arch != LLM_ARCH_MINICPM5_MOE && arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN4EXP) {
-        throw std::runtime_error("moe_slot_bank is currently implemented only for minicpm5_moe, qwen35moe and qwen4exp");
+    if (arch != LLM_ARCH_MINICPM5_MOE && arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN4EXP && arch != LLM_ARCH_GEMMA4) {
+        throw std::runtime_error("moe_slot_bank is currently implemented only for minicpm5_moe, qwen35moe, qwen4exp and gemma4");
     }
     if (bank_size < layout->n_expert_used) {
         throw std::runtime_error("moe_slot_bank must be at least expert_used_count");

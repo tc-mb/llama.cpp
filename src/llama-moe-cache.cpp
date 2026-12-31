@@ -3519,7 +3519,8 @@ void llama_moe_cache::impl::init_windows(const llama_model & model, const std::v
                 d = devices.end() - 1;
                 d->backend = *backend;
                 d->buft = buft;
-                d->ctx = init_ctx(3*std::size(llama_layer::moe_projections)*layers.size());
+                // A bank, two weight views and up to two slot-ordered scale vectors.
+                d->ctx = init_ctx(5*std::size(llama_layer::moe_projections)*layers.size());
             }
             const int32_t id = (int32_t) (d - devices.begin());
             auto it = std::find_if(groups.begin() + first_group, groups.end(), [&](const group & g) {
@@ -3563,7 +3564,22 @@ void llama_moe_cache::impl::init_windows(const llama_model & model, const std::v
                     ggml_set_name(window, w->name);
                     first += count;
                 }
-                windows[il].bindings.push_back({ w, prefill, window, entry });
+                auto & bindings = windows[il].bindings;
+                bindings.push_back({ w, { prefill, nullptr }, { window, nullptr }, entry, {} });
+                if (const auto * scale = model.w_scales.get(w)) {
+                    auto & b = bindings.back();
+                    if (!no_alloc) {
+                        b.scales.resize(ggml_nelements(scale));
+                        ggml_backend_tensor_get(scale, b.scales.data(), 0, ggml_nbytes(scale));
+                    }
+                    for (auto * view : { &b.prefill, &b.window }) {
+                        if (view->weight) {
+                            view->scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, view->weight->ne[2]);
+                            ggml_set_name(view->scale, scale->name);
+                            resident += ggml_nbytes(view->scale);
+                        }
+                    }
+                }
                 ++n_views;
             }
             GGML_ASSERT(first == g.n_slots);
@@ -3613,7 +3629,7 @@ llama_moe_slot_runtime * llama_moe_cache::slot_runtime() const {
 }
 
 ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w, int32_t il, bool decode) const {
-    return pimpl->installer ? pimpl->installer->get_experts(w, il, decode) : pimpl->get_experts(w, il);
+    return pimpl->installer ? pimpl->installer->get_view(w, il, decode).weight : pimpl->get_experts(w, il);
 }
 
 std::vector<ggml_tensor *> llama_moe_cache::get_experts_all(const ggml_tensor * w) const {
@@ -3850,7 +3866,11 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
     return experts;
 }
 
-ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache_scale kind, int32_t il) const {
+ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache_scale kind, int32_t il, bool decode) const {
+    if (pimpl->installer) {
+        GGML_ASSERT(kind == LLAMA_MOE_CACHE_SCALE_WEIGHT);
+        return pimpl->installer->get_view(w, il, decode).scale;
+    }
     return pimpl->get_scales(w, kind, il);
 }
 
