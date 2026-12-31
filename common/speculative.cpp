@@ -3252,6 +3252,11 @@ common_params common_base_params_to_speculative(const common_params & params) {
             result.cpuparams.n_threads       = params_spec.cpuparams.n_threads;
             result.cpuparams_batch.n_threads = params_spec.cpuparams_batch.n_threads;
         }
+
+        // LES layout settings describe the target model
+        result.moe_slot_bank         = 0;
+        result.moe_decode_window     = 0;
+        result.moe_prefill_resident  = 0;
     }
 
     result.cache_type_k  = params_spec.cache_type_k;
