@@ -20,17 +20,21 @@ static void check(bool ok, const char * message) {
 static void run(char ** argv) {
     const std::string mode = argv[1];
     const bool split = mode == "sync";
-    const bool full = split || mode == "single";
+    const bool full = split || mode == "single" || mode == "standard";
     const int width = std::stoi(argv[4]);
     auto mp = llama_model_default_params();
     mp.n_gpu_layers = 99;
-    if (full || mode == "folded" || mode == "bank") {
+#ifdef STANDARD_ONLY
+    check(mode == "standard", "mode");
+#else
+    if (split || mode == "single" || mode == "folded" || mode == "bank") {
         mp.moe_slot_bank = full ? 256 : 16;
         mp.moe_decode_window = full ? 39 : mode == "bank" ? 0 : 12;
         mp.moe_prefill_resident = full ? 32 : 0;
     } else {
-        check(mode == "plain", "mode");
+        check(mode == "plain" || mode == "standard", "mode");
     }
+#endif
 
     std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
         llama_model_load_from_file(argv[2], mp), llama_model_free);

@@ -7,7 +7,7 @@ import sys
 import time
 
 from compare import ROOT, ENTRY, bench, check, dump, now, sha, start
-from regression import FEAT, CANDIDATE, BUILDS, setup
+from regression import FEAT, CANDIDATE, OFFICIAL, BUILDS, setup
 from plain import digest, slice_model
 
 HERE = Path(__file__).resolve().parent
@@ -20,6 +20,8 @@ def build(output, name, path):
     cmd = ['/usr/bin/clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O2',
            '-I'+str(repo/'include'), '-I'+str(repo/'ggml/include'), str(HERE/'ubatch.cpp'),
            str(lib/'libllama.dylib'), '-Wl,-rpath,'+str(lib), '-o', str(output/('les-ubatch-'+name))]
+    if path == OFFICIAL:
+        cmd.insert(1, '-DSTANDARD_ONLY')
     dump(output/(name+'.build.json'), cmd)
     subprocess.run(cmd, check=True)
 
@@ -42,21 +44,22 @@ def fixture(args, initial):
 
 
 def run_one(args, folder, name, mode, case, width, initial, fixtures):
-    full = mode in ('sync','single')
+    full = mode in ('sync','single','standard')
+    les = mode not in ('plain','standard')
     executable = args.output/('les-ubatch-'+name)
     path = VERSIONS[name]
     binary = path/'build/bin'
-    model = args.models/bench.PACKED if full else args.output/('fold.gguf' if mode == 'plain' else 'fold-les.gguf')
+    model = args.models/(bench.PACKED if les else bench.ORIGINAL) if full else args.output/('fold.gguf' if mode == 'plain' else 'fold-les.gguf')
     prompt = args.inputs/(case+'.txt')
     check(sha(prompt) == args.manifest['input'][prompt.name], 'input')
     label = name+'-'+mode
     trace = folder/(label+'.f32')
     cmd = [f'DYLD_LIBRARY_PATH={binary}:{Path.home()}/.local/libomp/lib', 'DYLD_PRINT_LIBRARIES=1',
            'GGML_METAL_SHARED_BUFFERS_ENABLE=1']
-    if mode != 'plain':
+    if les:
         cmd.extend(['LLAMA_MOE_F_NOCACHE=1', 'LLAMA_MOE_IO_PRIORITY=1', 'LLAMA_MOE_ADAPT_READ=1',
                     'LLAMA_MOE_RETAIN_REUSE=1', 'LLAMA_MOE_LOG_EVERY_STEP=1'])
-    if full:
+    if full and les:
         cmd.append('LLAMA_MOE_LAYER_WINDOWS='+','.join(f'{i}:{w}' for i,w in enumerate(ENTRY['widths'])))
     cmd.extend(map(str, [executable, mode, model, prompt, width, trace]))
     meta = dict(revision=BUILDS[path][1], binary=sha(executable), input_hash=sha(prompt),
@@ -86,14 +89,16 @@ def run_one(args, folder, name, mode, case, width, initial, fixtures):
         check(('offloaded 41/41' if full else 'offloaded 5/5') in log, 'offload')
         if not full:
             check('loaded 4 Hadamard-folded weight(s)' in log, 'missing transformations')
-        if mode != 'plain':
+        if les:
             check('bypass (F_NOCACHE=1)' in log and 'pack_layers=' in log, 'LES not active')
+        else:
+            check('pack_layers=' not in log and 'MoE cache size =' not in log, 'unexpected cache')
         # The older build sends the same line to both stderr and the logger.
         events = re.findall(r'(prefill|decode) #(\d+) tok=(\d+) layers=(\d+)', log)
         rows = [(int(n),int(l)) for _,_,n,l in dict.fromkeys(events)]
         result.update(loaded=True, ids=list(map(int, out[1:])), logits_sha=sha(trace), vocab=vocab, calls=calls,
                       step_rows=rows, tokens=count, width=width)
-        if full:
+        if full and les:
             check('40 layers bound decode tensors' in log and 'lookahead-prefetch: on depth=8' in log, 'LES config')
             expected = [min(width,count-i) for i in range(0,count,width)] + [1]*15
             result['widths_verified'] = [n for n,_ in rows] == expected
@@ -116,10 +121,15 @@ def compare_pair(folder, a, b, records):
     return result
 
 
-def run(args, order):
+def run(args, order, verify_fold=None):
     for name, path in VERSIONS.items():
         build(args.output, name, path)
     initial = start(args)
+    if verify_fold:
+        cmd = [sys.executable, '-B', str(HERE/'foldcheck.py'), str(verify_fold)]
+        check_result = bench.measure(args.output, 'foldcheck', cmd, initial, dict(fixture=str(verify_fold)))
+        dump(args.output/'foldcheck.json', check_result)
+        bench.guard(bench.memory(), initial)
     reports = {}
     for i,(case, width, modes) in enumerate(order):
         if i:
@@ -142,6 +152,8 @@ def run(args, order):
                                                         width, initial, fixtures)
                     for mode in modes[1:]:
                         comparisons.append(compare_pair(folder,name+'-'+modes[0],name+'-'+mode,results))
+                if modes == ['standard']:
+                    comparisons.append(compare_pair(folder,'upstream-standard','p01-standard',results))
                 for mode in modes:
                     comparisons.append(compare_pair(folder,'feat-'+mode,'p01-'+mode,results))
                 dump(folder/'comparisons.json', comparisons)
@@ -162,9 +174,16 @@ if __name__ == '__main__':
     parser.add_argument('output', type=Path)
     parser.add_argument('--cases', nargs='+', choices=('t8','long_4k','fold'), default=['t8','long_4k','fold'])
     parser.add_argument('--prepare', action='store_true')
+    parser.add_argument('--standard-control', action='store_true', help='run the original 4K GGUF with all expert caches off')
+    parser.add_argument('--verify-fold', type=Path, help='independently verify a prior folded fixture before the control')
     opts = parser.parse_args()
     if opts.prepare:
         slice_model(ROOT/'models'/bench.ORIGINAL, opts.output/'fold.gguf', fold_down=True)
+    elif opts.standard_control:
+        VERSIONS['upstream'] = OFFICIAL
+        order = [('long_4k', 512, ['standard'])]
+        with setup(opts.output, tuple(VERSIONS.values()), order) as options:
+            run(options, order, opts.verify_fold)
     else:
         order = [(case, 1 if case == 't8' else 512, ['plain','bank','folded'] if case == 'fold'
                   else ['sync','single']) for case in opts.cases]
