@@ -34,7 +34,8 @@ def measure(args,folder,label,command,initial,files=()):
                 break
             time.sleep(1)
         check(bench.empty(before),'cache still resident')
-    meta=dict(revision=BASE,library=sha(BIN/'libllama.dylib'),ready=before)
+    libraries=next((s.split('=',1)[1].split(':')[0] for s in command if s.startswith('DYLD_LIBRARY_PATH=')),None)
+    meta=dict(revision=BASE,library=sha(Path(libraries)/'libllama.dylib') if libraries else None,ready=before)
     result=bench.measure(folder,label,command,initial,meta,limit=8192)
     bench.guard(bench.memory(),initial)
     dump(folder/(label+'.json'),result)
