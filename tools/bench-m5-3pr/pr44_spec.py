@@ -63,7 +63,7 @@ def prepare(args,folder,initial):
     dump(folder/'fixtures.json',{p.name:sha(p) for p in folder.glob('*.gguf')})
 
 
-def run(args,folder,initial,case):
+def run(args,folder,initial,case,binary=BIN,extra_env=()):
     f,=[x for x in (args.fixtures or args.output).glob('prepare.a*') if (x/'complete').exists()]
     tree=case=='tree'
     mtp=case.startswith('mtp')
@@ -81,14 +81,14 @@ def run(args,folder,initial,case):
            '-nr','-c','512','-b','128','-ub','128','-t','4','-tb','4']
     flags+=['-lv','5']
     bank=['--moe-slot-bank',('256' if full else '16'),'--moe-decode-window','12','--moe-prefill-resident','8']
-    cmd=env(BIN)+[str(BIN/exe),'-m',str(target),*flags,'-n','15','--spec-type',spec,
+    cmd=env(binary)+[*extra_env,str(binary/exe),'-m',str(target),*flags,'-n','15','--spec-type',spec,
                   '--spec-draft-n-max','2','--spec-draft-n-min','1','--spec-draft-p-min','0']
     if not mtp:
         cmd+=['-md',str(SLICE),'-ngld','99']
     if les:
         cmd+=bank
     rec,log,out=measure(args,folder,case,cmd,initial,[target])
-    check('MTL0 (Apple M5)' in log and str(BIN/'libllama.') in log,'backend')
+    check('MTL0 (Apple M5)' in log and str(binary/'libllama.') in log,'backend')
     check(('pack_layers=' in log)==les,'LES status')
     if mtp:
         check('creating MTP draft context against the target model' in log and 'loading draft model' not in log,'sharing')
@@ -107,7 +107,7 @@ def run(args,folder,initial,case):
     time.sleep(10)
     # Same greedy target without speculation. The MTP fixture uses the unmodified four-layer trunk.
     ref=(args.models/bench.PACKED) if full else SLICE
-    reference=env(BIN)+[str(BIN/'llama-completion'),'-m',str(ref),*flags,'-n',str(predicted),
+    reference=env(binary)+[str(binary/'llama-completion'),'-m',str(ref),*flags,'-n',str(predicted),
                         '--no-conversation','--no-display-prompt']
     if full:
         reference+=bank
