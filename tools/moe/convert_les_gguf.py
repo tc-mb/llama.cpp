@@ -96,8 +96,11 @@ def open_source(model_paths: list[str]) -> Source:
     if len(readers) > 1 or "split.count" in readers[0].fields or "split.no" in readers[0].fields:
         for path, reader in zip(paths, readers):
             count = reader.fields.get("split.count")
-            if count is None or count.contents() != len(readers):
-                raise PackError(f"{path}: expected a complete set of {len(readers)} shards")
+            if count is None:
+                raise PackError(f"{path}: missing split.count")
+            expected = count.contents()
+            if expected != len(readers):
+                raise PackError(f"{path}: shard count mismatch (split.count={expected}, supplied={len(readers)})")
             if "split.no" not in reader.fields:
                 raise PackError(f"{path}: missing split.no")
         shards = sorted(zip(paths, readers), key=lambda pair: pair[1].fields["split.no"].contents())
@@ -450,13 +453,20 @@ def pack(args: argparse.Namespace) -> int:
 # verify / probe
 # ---------------------------------------------------------------------------------------------
 
-def same_bytes(a: np.ndarray, b: np.ndarray) -> bool:
+def first_different_byte(a: np.ndarray, b: np.ndarray) -> int | None:
     # Qwen4's per-layer embedding can exceed 10 GiB. Bound the comparison buffer.
     chunk = 16 * 1024 * 1024
     a = np.asarray(a).view(np.uint8).reshape(-1)
     b = np.asarray(b).view(np.uint8).reshape(-1)
-    return a.size == b.size and all(np.array_equal(a[i:i + chunk], b[i:i + chunk])
-                                    for i in range(0, a.size, chunk))
+    size = min(a.size, b.size)
+    diff = np.empty(min(chunk, size), dtype=np.bool_)
+    for start in range(0, size, chunk):
+        end = min(start + chunk, size)
+        block = diff[:end - start]
+        np.not_equal(a[start:end], b[start:end], out=block)
+        if block.any():
+            return start + int(block.argmax())
+    return None if a.size == b.size else size
 
 
 def verify(args: argparse.Namespace) -> int:
@@ -520,7 +530,7 @@ def verify(args: argparse.Namespace) -> int:
                   f"{tensor.tensor_type.name}/{tensor.shape}")
             bad += 1
             continue
-        if not same_bytes(tensor.data, other.data):
+        if first_different_byte(tensor.data, other.data) is not None:
             print(f"bytes differ: {tensor.name}")
             bad += 1
             continue
@@ -532,8 +542,9 @@ def verify(args: argparse.Namespace) -> int:
         want = interleave(layer_layout(experts[layer]), n_expert)
         info = by_name[group["tensor_name"]]
         have = np.asarray(info.data).view(np.uint8).reshape(want.shape)
-        if not same_bytes(want, have):
-            row = int(np.argwhere((want != have).any(axis=1))[0][0])
+        offset = first_different_byte(want, have)
+        if offset is not None:
+            row = offset // group["expert_stride"]
             print(f"{group['tensor_name']}: differs from the source interleave "
                   f"(first differing expert: {row})")
             bad += 1

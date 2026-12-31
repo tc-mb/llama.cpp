@@ -55,13 +55,14 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    if (params.speculative.draft.mparams.path.empty()) {
-        LOG_ERR("%s: --model-draft is required\n", __func__);
-        return 1;
-    }
     const auto & types = params.speculative.types;
     if (std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != types.end()) {
         LOG_ERR("%s: use llama-speculative-simple for MTP drafts\n", __func__);
+        return 1;
+    }
+
+    if (params.speculative.draft.mparams.path.empty()) {
+        LOG_ERR("%s: --model-draft is required\n", __func__);
         return 1;
     }
 
