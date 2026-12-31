@@ -874,7 +874,7 @@ public:
             }
             if (promote_budget > 0) {
                 promote_budget = std::min(promote_budget, usable_min);
-                const float mib = (float) ((double) promote_budget * (double) model.moe_experts_layer_count() *
+                const float mib = (float) ((double) promote_budget * (double) n_enabled *
                                            (double) stride0 / 1024.0 / 1024.0);
                 moe_log("prefill-resident: on up to %d experts/layer written back to the decode window "
                         "(%.0f MiB memcpy per frame)",
