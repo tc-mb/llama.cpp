@@ -53,7 +53,7 @@ def setup(args):
     if {'t8','long_4k'}.intersection(args.cases):
         check(digest(args.models/bench.PACKED) == HASHES[bench.PACKED], 'V4.7 model')
     dump(args.output/'metadata.json', dict(runner=read('git','rev-parse','HEAD'), feat=FEAT, candidate=CANDIDATE,
-                                         files=args.files, schedule=args.cases, trace=args.trace_4k, reverse=args.reverse, time=now()))
+                                         files=args.files, schedule=args.cases, trace=args.trace_4k, reverse=args.reverse, position_check=args.position_check, time=now()))
 
 
 def pages(helper, mode, files):
@@ -125,7 +125,11 @@ def main(args):
     initial = start(args)
     last = None
     for case in args.cases:
-        for r, block in enumerate(blocks(case, args.rounds)):
+        order = blocks(case, args.rounds)
+        if args.position_check:
+            # The previous slowdowns were at starts 3 and 4. Put the same baseline in both positions.
+            order = [[(arm,'cold')]*2 for arm in ('pr44','feat')]
+        for r, block in enumerate(order):
             if args.reverse:
                 block = block[::-1]
             for attempt in range(1,4):
@@ -169,7 +173,10 @@ if __name__ == '__main__':
     parser.add_argument('--rounds',type=int,default=2)
     parser.add_argument('--trace-4k', action='store_true')
     parser.add_argument('--reverse', action='store_true')
+    parser.add_argument('--position-check', action='store_true')
     opts = parser.parse_args()
+    if opts.position_check:
+        check(opts.trace_4k and not opts.reverse, 'position check needs 4K tracing')
     if opts.trace_4k or opts.reverse:
         check(opts.cases == ['long_4k'], 'tracing and reversed order are for 4K comparisons')
     if opts.trace_4k:
