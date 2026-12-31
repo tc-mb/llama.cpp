@@ -1,9 +1,11 @@
 """Compare unmodified V4.7 settings across builds and isolate Qwen4's file-cache policy."""
 import argparse
+import concurrent.futures
 import json
 from pathlib import Path
 import re
 import subprocess
+import threading
 import time
 
 import compare
@@ -11,6 +13,7 @@ import qwen4
 from compare import ROOT, SUPPORT, MANIFEST, bench, check, dump, now, read, sha, start
 from packed_trio import HASHES
 from plain import digest
+from diagnose_4k import sample_thermal
 
 FEAT = 'add425b7f6d085bc9ef4c7a37809e8387636b0e5'
 CANDIDATE = '886cca23c23a099074ba3b1d699bd477bfead1ae'
@@ -45,12 +48,12 @@ def setup(args):
     args.verbosity = 5
     args.build = args.feat
     args.les_update = args.candidate
-    args.coverage = args.p0_control = args.trace_4k = args.cache_test = args.les_cache_test = False
+    args.coverage = args.p0_control = args.cache_test = args.les_cache_test = False
     subprocess.run(['cc','-O2','-Wall','-Werror',str(SUPPORT/'cache-pages.c'),'-o',str(args.helper)],check=True)
     if {'t8','long_4k'}.intersection(args.cases):
         check(digest(args.models/bench.PACKED) == HASHES[bench.PACKED], 'V4.7 model')
     dump(args.output/'metadata.json', dict(runner=read('git','rev-parse','HEAD'), feat=FEAT, candidate=CANDIDATE,
-                                         files=args.files, schedule=args.cases, time=now()))
+                                         files=args.files, schedule=args.cases, trace=args.trace_4k, reverse=args.reverse, time=now()))
 
 
 def pages(helper, mode, files):
@@ -123,6 +126,8 @@ def main(args):
     last = None
     for case in args.cases:
         for r, block in enumerate(blocks(case, args.rounds)):
+            if args.reverse:
+                block = block[::-1]
             for attempt in range(1,4):
                 dest = args.output/f'{case}.r{r}.a{attempt}'
                 dest.mkdir()
@@ -162,4 +167,19 @@ if __name__ == '__main__':
     parser.add_argument('output',type=Path)
     parser.add_argument('--cases',nargs='+',choices=('t8','long_4k','mmap','policy'),required=True)
     parser.add_argument('--rounds',type=int,default=2)
-    main(parser.parse_args())
+    parser.add_argument('--trace-4k', action='store_true')
+    parser.add_argument('--reverse', action='store_true')
+    opts = parser.parse_args()
+    if opts.trace_4k or opts.reverse:
+        check(opts.cases == ['long_4k'], 'tracing and reversed order are for 4K comparisons')
+    if opts.trace_4k:
+        stop = threading.Event()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            states = pool.submit(sample_thermal, stop)
+            try:
+                main(opts)
+            finally:
+                stop.set()
+                dump(opts.output/'thermal.json', states.result())
+    else:
+        main(opts)
