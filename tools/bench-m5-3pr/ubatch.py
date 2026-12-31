@@ -22,17 +22,19 @@ def build(output, name, path):
            str(lib/'libllama.dylib'), '-Wl,-rpath,'+str(lib), '-o', str(output/('les-ubatch-'+name))]
     if path == OFFICIAL:
         cmd.insert(1, '-DSTANDARD_ONLY')
+    if path == FEAT:
+        cmd[1:1] = ['-DINSPECT_FEAT', '-I'+str(repo/'src')]
     dump(output/(name+'.build.json'), cmd)
     subprocess.run(cmd, check=True)
 
 
-def fixture(args, initial):
+def fixture(args, initial, count):
     src = args.models/bench.ORIGINAL
     plain = args.output/'fold.gguf'
     packed = args.output/'fold-les.gguf'
     converter = str(BUILDS[CANDIDATE][0]/'tools/moe/convert_les_gguf.py')
     commands = [
-        ('fold', [str(HERE/'ubatch.py'), str(args.output), '--prepare']),
+        ('fold', [str(HERE/'ubatch.py'), str(args.output), '--prepare', str(count)]),
         ('pack', [converter, 'pack', '--model', str(plain), '--out', str(packed)]),
         ('verify', [converter, 'verify', '--model', str(plain), '--packed', str(packed)]),
     ]
@@ -88,7 +90,7 @@ def run_one(args, folder, name, mode, case, width, initial, fixtures):
         check(len(out) == 17 and trace.stat().st_size == 16*vocab*4, 'incomplete trace')
         check(('offloaded 41/41' if full else 'offloaded 5/5') in log, 'offload')
         if not full:
-            check('loaded 4 Hadamard-folded weight(s)' in log, 'missing transformations')
+            check(f'loaded {args.fold_count} Hadamard-folded weight(s)' in log, 'missing transformations')
         if les:
             check('bypass (F_NOCACHE=1)' in log and 'pack_layers=' in log, 'LES not active')
         else:
@@ -130,12 +132,20 @@ def run(args, order, verify_fold=None):
         check_result = bench.measure(args.output, 'foldcheck', cmd, initial, dict(fixture=str(verify_fold)))
         dump(args.output/'foldcheck.json', check_result)
         bench.guard(bench.memory(), initial)
+        if FEAT in VERSIONS.values():
+            path = verify_fold/'fold-les.gguf'
+            lib = FEAT/'build/bin'
+            cmd = [f'DYLD_LIBRARY_PATH={lib}:{Path.home()}/.local/libomp/lib', 'GGML_METAL_SHARED_BUFFERS_ENABLE=1',
+                   str(args.output/'les-ubatch-feat'), 'bindings', str(path), '-', '512', '-']
+            check_result = bench.measure(args.output, 'bindings', cmd, initial, dict(fixture=str(path)))
+            dump(args.output/'bindings.json', check_result)
     reports = {}
     for i,(case, width, modes) in enumerate(order):
         if i:
             time.sleep(30)
-        folded = case == 'fold'
-        fixtures = fixture(args,initial) if folded else None
+        folded = case in ('fold','first')
+        args.fold_count = 1 if case == 'first' else 4
+        fixtures = fixture(args,initial,args.fold_count) if folded else None
         if fixtures:
             dump(args.output/'fixtures.json', fixtures)
         for attempt in range(1,4):
@@ -172,20 +182,21 @@ def run(args, order, verify_fold=None):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('output', type=Path)
-    parser.add_argument('--cases', nargs='+', choices=('t8','long_4k','fold'), default=['t8','long_4k','fold'])
-    parser.add_argument('--prepare', action='store_true')
+    parser.add_argument('--cases', nargs='+', choices=('t8','long_4k','fold','first'), default=['t8','long_4k','fold'])
+    parser.add_argument('--prepare', type=int, choices=(1,4))
     parser.add_argument('--standard-control', action='store_true', help='run the original 4K GGUF with all expert caches off')
     parser.add_argument('--verify-fold', type=Path, help='independently verify a prior folded fixture before the control')
     opts = parser.parse_args()
     if opts.prepare:
-        slice_model(ROOT/'models'/bench.ORIGINAL, opts.output/'fold.gguf', fold_down=True)
+        slice_model(ROOT/'models'/bench.ORIGINAL, opts.output/'fold.gguf', fold_down=opts.prepare)
     elif opts.standard_control:
         VERSIONS['upstream'] = OFFICIAL
         order = [('long_4k', 512, ['standard'])]
         with setup(opts.output, tuple(VERSIONS.values()), order) as options:
             run(options, order, opts.verify_fold)
     else:
-        order = [(case, 1 if case == 't8' else 512, ['plain','bank','folded'] if case == 'fold'
+        check(not {'first','fold'} <= set(opts.cases), 'use a fresh directory for each folded model')
+        order = [(case, 1 if case == 't8' else 512, ['plain','bank','folded'] if case in ('fold','first')
                   else ['sync','single']) for case in opts.cases]
         with setup(opts.output, (FEAT,CANDIDATE), order) as options:
-            run(options, order)
+            run(options, order, opts.verify_fold)

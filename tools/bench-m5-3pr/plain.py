@@ -19,7 +19,7 @@ def digest(path):
     return h.hexdigest()
 
 
-def slice_model(source, target, fold_down=False):
+def slice_model(source, target, fold_down=0):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]/'gguf-py'))
     from gguf import GGUFReader, GGUFWriter, GGUFValueType
 
@@ -46,7 +46,7 @@ def slice_model(source, target, fold_down=False):
     if fold_down:
         import numpy as np
         from gguf import GGMLQuantizationType, dequantize
-        folded = {f'blk.{i}.ffn_down_exps.weight' for i in range(4)}
+        folded = {f'blk.{i}.ffn_down_exps.weight' for i in range(fold_down)}
         writer.add_prism_hadamard_version(1)
         writer.add_prism_hadamard_transform('normalized-sylvester-walsh-hadamard')
         writer.add_prism_hadamard_block_size(64)
@@ -57,7 +57,7 @@ def slice_model(source, target, fold_down=False):
         while len(h) < 64:
             h = np.block([[h, h], [h, -h]])
         h /= 8
-        check(np.array_equal(h @ h, np.eye(64)), 'rotation')
+        check(np.array_equal(np.einsum('ij,jk->ik',h,h), np.eye(64)), 'rotation')
 
     # The outer NumPy axis indexes experts for both the router and the three projections.
     reduced = 0
@@ -76,8 +76,9 @@ def slice_model(source, target, fold_down=False):
             w = dequantize(data, dtype)
             check(w.shape[-1] % 64 == 0, 'fold width')
             blocks = w.reshape(-1, 64)
-            data = (blocks @ h).astype(np.float16).reshape(w.shape)
-            error = np.linalg.norm(data.reshape(-1, 64).astype(np.float32) @ h - blocks) / np.linalg.norm(w)
+            data = np.einsum('ij,jk->ik',blocks,h).astype(np.float16).reshape(w.shape)
+            recovered = np.einsum('ij,jk->ik',data.reshape(-1, 64).astype(np.float32),h)
+            error = np.linalg.norm(recovered - blocks) / np.linalg.norm(w)
             check(error < 0.001, 'fold residual')
             print(tensor.name, 'relative residual', error)
             dtype = GGMLQuantizationType.F16

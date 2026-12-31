@@ -1,5 +1,8 @@
 // Compare one logical prompt against independently synchronized calls with identical boundaries.
 #include "llama.h"
+#ifdef INSPECT_FEAT
+#include "llama-model.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -27,7 +30,7 @@ static void run(char ** argv) {
 #ifdef STANDARD_ONLY
     check(mode == "standard", "mode");
 #else
-    if (split || mode == "single" || mode == "folded" || mode == "bank") {
+    if (split || mode == "single" || mode == "folded" || mode == "bank" || mode == "bindings") {
         mp.moe_slot_bank = full ? 256 : 16;
         mp.moe_decode_window = full ? 39 : mode == "bank" ? 0 : 12;
         mp.moe_prefill_resident = full ? 32 : 0;
@@ -44,6 +47,24 @@ static void run(char ** argv) {
         return;
     }
     check(model != nullptr, "load");
+#ifdef INSPECT_FEAT
+    if (!full) {
+        for (size_t i = 0; i < model->layers.size(); ++i) {
+            const auto & layer = model->layers[i];
+            const std::string key = "blk." + std::to_string(i) + ".ffn_down_exps.weight";
+            size_t names = 0;
+            for (const auto & item : model->tensors_by_name) {
+                names += item.first == key;
+            }
+            fprintf(stderr, "binding layer=%zu names=%zu prefill=%zu window=%zu separate=%d\n", i, names,
+                    model->hdmd.rot.count(layer.ffn_down_exps), model->hdmd.rot.count(layer.ffn_down_exps_dec),
+                    int(layer.ffn_down_exps_dec != nullptr));
+        }
+        if (mode == "bindings") {
+            return;
+        }
+    }
+#endif
     auto cp = llama_context_default_params();
     cp.n_batch = full ? 4608 : 512;
     cp.n_ubatch = width;
