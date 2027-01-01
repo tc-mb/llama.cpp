@@ -152,15 +152,78 @@ def report(args):
     tmp.replace(args.output/'summary.json')
 
 
+def run_read_pilot(args):
+    order, samples = verify(args)
+    if args.check_only:
+        return
+
+    initial = tiers.start(args)
+    due = 0
+    cases = [(2, (8, 2, 1)), (10, (2, 1, 8)), (24, (1, 8, 2))]
+    for num, caps in cases:
+        if args.name == 'gemma4':
+            caps = caps[::-1]
+        cat, sid, _ = order[num-1]
+        sample = samples[sid]
+        ref = args.build/args.name
+        original, = ref.glob(f'{num-1:02}.{cat}.*/les/result.json')
+        baseline = json.loads(original.read_text())
+        check(baseline['rev'] == PRODUCT and baseline['sample'] == sid, 'wrong reference')
+        for attempt in range(1, 4):
+            try:
+                results = {}
+                for cap in caps:
+                    sp.wait_until(due, f'before #{num} read={cap}')
+                    folder = args.output/f'{num:02}.{cat}.a{attempt}.read{cap}'
+                    folder.mkdir()
+                    args.read_cap = cap
+                    result = sp.launch(args, folder/'les', 'les', sample, initial)
+                    same = sp.compare_results(baseline, result)
+                    cache = result['cache']
+                    steps = sum(t['timings']['predicted_n']-1 for t in result['turns'])
+                    check(steps > 0, 'empty decode')
+                    row = dict(case=num, cap=cap, steps=steps,
+                               pp=result['result']['prompt_per_second'],
+                               tg=result['result']['predicted_per_second'],
+                               decode_ms=result['result']['predicted_ms'],
+                               foreground=cache['miss_pred']+cache['miss_unpred'],
+                               same_previous=all(t['output'] for t in same), cache=cache,
+                               peak_mib=result['peak_mib'], ssd_mib=result['ssd_mib'])
+                    results[cap] = result
+                    sp.put(folder/'complete.json', row)
+                    sp.log('RESULT', args.name, num, cap, steps, row['tg'],
+                           cache['published'], cache['pf_used'], row['same_previous'])
+                    due = result['end'] + 60 + (900 if result['drive']['slow'] else 0)
+                for cap in (2, 1):
+                    same = sp.compare_results(results[8], results[cap])
+                    check(all(t['input'] and t['output'] and t['finish'] for t in same) and
+                          [t['usage'] for t in results[8]['turns']] ==
+                          [t['usage'] for t in results[cap]['turns']], 'cap response mismatch')
+                sp.put(args.output/f'{num:02}.json', dict(case=num, sample=sid, caps=caps, attempt=attempt))
+                sp.log('PASS', args.name, num, caps)
+                break
+            except bench.MemoryStop as exc:
+                sp.put(args.output/f'pressure-{num}-{attempt}.json', dict(error=str(exc)))
+                if attempt == 3:
+                    raise
+                sp.log('pressure, retry entire case after cooling', exc)
+                due = time.time()+600
+                initial = tiers.start(args)
+    sp.log('FINISHED', args.name, '3/3')
+
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('build',type=Path)
     parser.add_argument('model',choices=['qwen36','gemma4','qwen4'])
     parser.add_argument('--check-only',action='store_true')
+    parser.add_argument('--read-pilot',type=Path,help='fresh result directory for the LES read cap comparison')
     parser.add_argument('--qwen4-peak-mib',type=int,choices=[8192,10240],default=8192)
     a=parser.parse_args()
     build=a.build.resolve()
-    output=build/a.model
+    output=(a.read_pilot.resolve() if a.read_pilot else build)/a.model
+    if a.read_pilot:
+        check(a.model in ('qwen4','gemma4') and not output.exists(), 'expected fresh read pilot')
     output.mkdir(exist_ok=True)
     limit=a.qwen4_peak_mib if a.model=='qwen4' else 8192
     args=argparse.Namespace(device='M5',multi=True,harness=ROOT/'les-harness23-1229',build=build,output=output,
@@ -172,6 +235,8 @@ def main():
     bench.cache_action=cache_action
     with (build/'active.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if a.read_pilot:
+            return run_read_pilot(args)
         if not a.check_only and not (output/'verified').exists():
             start=int((build/'compile.rc').stat().st_mtime)
             for last in build.glob('*/*/complete.json'):

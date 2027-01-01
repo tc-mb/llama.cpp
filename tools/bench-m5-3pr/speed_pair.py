@@ -126,6 +126,8 @@ def command(args,folder,arm,port):
                 'LLAMA_MOE_RETAIN_REUSE=1','LLAMA_MOE_LAYER_WINDOWS='+','.join(f'{i}:{w}' for i,w in enumerate(args.entry['widths']))]
         flags = ['--moe-slot-bank',str(args.entry.get('bank',256)),
                  '--moe-decode-window',str(min(args.entry['widths'])),'--moe-prefill-resident','32']
+        if hasattr(args, 'read_cap'):
+            env.append('LLAMA_MOE_PREFETCH_READ='+str(args.read_cap))
         if getattr(args, 'decode_mode', None):
             env.append('LLAMA_MOE_DECODE_ABLATION='+args.decode_mode)
     else:
@@ -226,8 +228,11 @@ def check_log(args,folder,arm):
     bank = args.entry.get('bank',256)
     planned = getattr(args,'multi',False) or getattr(args,'decode_mode',None)
     budget_marker = f"{args.entry['les']:.2f} MiB " + ('planned' if planned else 'resident')
+    cap = getattr(args, 'read_cap', 8)
+    if hasattr(args, 'read_cap'):
+        check('prefill_prefetch=on' in text and f'lookahead-split: read={cap} predict=1' in text, 'prefill')
     for s in ('bypass (F_NOCACHE=1)',f'pack_layers={layers}/{layers} bank={bank}','preadv=on',budget_marker,
-              'lookahead-prefetch: on depth=8 read=8 window=on',f'{layers} layers bound decode tensors','per-layer widths on'):
+              f'lookahead-prefetch: on depth=8 read={cap} window=on',f'{layers} layers bound decode tensors','per-layer widths on'):
         check(s in text,'LES '+s)
     info=re.findall(r'lookahead-prefetch: armed=[^\n]+',text)
     total=re.findall(r'total\[final\]: miss=(\d+) bytes=([\d.]+) MiB pread=(\d+)ms',text)
