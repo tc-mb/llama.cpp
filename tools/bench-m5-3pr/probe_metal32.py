@@ -28,16 +28,34 @@ def kernel_counts(folder):
     return dict(Counter(re.findall(r'q36-probe slots=\d+ rows=32 normal=\w+ actual=\w+', text)))
 
 
+def scores(dest, r):
+    text = (dest/'server.log').read_text(errors='replace')
+    lines = re.findall(r'q36-score ([^\n]+)',text)
+    groups = []
+    for line in lines:
+        z = line.split()
+        if int(z[0]) == 1:
+            groups.append([])
+        check(len(z)==12 and int(z[0]) == len(groups[-1])+1, 'non-contiguous scores')
+        groups[-1].append([int(z[1]), [[int(z[k]),float(z[k+1])] for k in range(2,12,2)]])
+    check([len(g) for g in groups]==[t['usage']['completion_tokens'] for t in r['turns']], 'score coverage')
+    for i, rows in enumerate(groups,1):
+        sp.put(dest/f'scores-{i}.json', rows)
+
+
 def matches(path, ref):
     a,b = [json.loads((p/'result.json').read_text()) for p in (path,ref)]
     same = sp.compare_results(a,b)
     check(all(t['input'] for t in same), 'inputs changed')
     out = []
     for i,t in enumerate(same,1):
-        sc,rc = [json.loads((p/f'scores-{i}.json').read_text()) for p in (path,ref)]
-        first = next((j for j,(x,y) in enumerate(zip(sc,rc),1) if x[0] != y[0]), None)
-        out.append(dict(same_message=t['output'], first_token_change=first,
-                        same_ids=[v[0] for v in sc]==[v[0] for v in rc], same_scores=sc==rc))
+        row = dict(same_message=t['output'])
+        if (ref/f'scores-{i}.json').exists():
+            sc,rc = [json.loads((p/f'scores-{i}.json').read_text()) for p in (path,ref)]
+            first = next((j for j,(x,y) in enumerate(zip(sc,rc),1) if x[0] != y[0]), None)
+            row.update(first_token_change=first, same_ids=[v[0] for v in sc]==[v[0] for v in rc],
+                       same_scores=sc==rc)
+        out.append(row)
     return out
 
 
@@ -47,7 +65,6 @@ def run(args):
         check((args.probe/arm/'revision').read_text().strip()==rev, arm)
     args.build = args.probe
     sp.command = command
-    sp.request = replay.trace_request
     initial = tiers.start(args)
     due = 0
     for index,(_,sid,_) in enumerate(pairs):
@@ -64,11 +81,14 @@ def run(args):
                     dest = root/name
                     r = sp.launch(args, dest, arm, samples[sid], initial)
                     due = r['end'] + 60 + (900 if r['drive']['slow'] else 0)
+                    scores(dest, r)
                     counts = kernel_counts(dest)
                     check(counts, 'missing 32-row kernel logs')
                     row = dict(case=num, mode=name, kernels=counts, peak=r['peak_mib'],
                                vs_official=matches(dest,ref.parent/'official'),
                                vs_les=matches(dest,ref.parent/'les'))
+                    if name != 'official':
+                        row['vs_official_probe'] = matches(dest,root/'official')
                     sp.put(dest/'comparison.json',row)
                     sp.log('CONTROL', json.dumps(row))
                 sp.put(root/'complete.json',dict(case=num))

@@ -19,3 +19,19 @@ diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-m
 +    if (use_mm) {
          // extra buffers for intermediate id mapping
          ggml_metal_buffer_id bid_tpe = bid_dst;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -5368,3 +5368,12 @@
++            const auto top = get_token_probabilities(ctx_tgt, tok_idx, 5);
++            if (top.size() >= 5) {
++                SLT_INF(slot, "q36-score %d %d %d %.9g %d %.9g %d %.9g %d %.9g %d %.9g\n",
++                        (int) slot.stats.n_gen, (int) id,
++                        (int) top[0].id, top[0].logit, (int) top[1].id, top[1].logit,
++                        (int) top[2].id, top[2].logit, (int) top[3].id, top[3].logit,
++                        (int) top[4].id, top[4].logit);
++            }
++
+             if (slot.task->params.sampling.n_probs > 0) {
+                 populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
+             }
