@@ -16,7 +16,6 @@ BASE = '93c99f1601307ee9ea5c2bb5a8139d90a37e8da6'
 TREE = '410566f1220240fa71ed4d0fd58a0a77e229fef3'
 BUILD_REV = '9dc7597a413f7ffdaafe567a33b32ba42715dfc4'
 OLD = ROOT/'lesspeed33.6VUlOzKA'
-ORDER = [(2,'ABC'), (7,'BCA'), (30,'CAB')]
 AFTER_BUILD = 180
 GAP = 60
 COOL = 600
@@ -94,9 +93,9 @@ def verify(args):
     args.calibrations=len(list(args.output.glob('probe-*')))
     binaries={name:bench.sha(d/'build/bin'/name) for name in ['llama-server','libllama-server-impl.dylib',
               'libllama.dylib','libggml-cpu.dylib','libggml-metal.dylib']}
-    chosen=[index[i-1] for i,_ in ORDER]
+    chosen=[index[i-1] for i in args.cases]
     meta=dict(base=BASE,build_rev=BUILD_REV,slot=(d/'slot').read_text().strip(),binaries=binaries,
-              inputs=chosen,budget=args.entry,models=args.files,order=[list(r) for r in ORDER],osl=sp.OSL,
+              inputs=chosen,budget=args.entry,models=args.files,order=[list(r) for r in args.order],osl=sp.OSL,
               after_build=AFTER_BUILD,gap=GAP,cool=COOL,extra=sp.EXTRA,selection=sp.SELECTION)
     path=args.output/'metadata.json'
     if path.exists():
@@ -139,7 +138,7 @@ def run(args):
         return
     due=(args.build/'build-exit').stat().st_mtime+AFTER_BUILD
     initial=tiers.start(args)
-    for (num,order),sample in zip(ORDER,selected):
+    for (num,order),sample in zip(args.order,selected):
         mark=args.output/f'triad-{num:02}.json'
         if mark.exists():
             due=json.loads(mark.read_text())['due']
@@ -187,8 +186,13 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser()
     parser.add_argument('build',type=Path)
     parser.add_argument('output',type=Path)
+    parser.add_argument('--cases',type=int,nargs=3,choices=range(1,34),default=[2,7,30],metavar='N',
+                        help='three distinct 1-based indices in the fixed 33-sample selection')
     parser.add_argument('--check-only',action='store_true')
     args=parser.parse_args()
+    if len(set(args.cases)) != 3:
+        parser.error('--cases requires three distinct samples')
+    args.order=list(zip(args.cases,('ABC','BCA','CAB')))
     args.harness=ROOT/'les-harness23-1229'
     args.support=args.harness/'Comni/bench/les-m5-direct'
     args.data=ROOT/'lesspeeddata.FVXvzaQT'
