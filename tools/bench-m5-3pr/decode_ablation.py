@@ -1,4 +1,4 @@
-"""M5 decode-only lookahead pilot. All three modes run a single patched feat build."""
+"""M5 decode-only lookahead pilot and matched upstream control."""
 import argparse
 import fcntl
 import json
@@ -64,11 +64,16 @@ def verify(args):
     check(bench.idle(),'model in use')
     check(read('git','-C',str(args.harness),'rev-parse','HEAD')==sp.SUPPORT and
           not read('git','-C',str(args.harness),'status','--porcelain'),'support changed')
-    d=args.build/'les'
-    for file,value in [(args.build/'build-exit','0'),(args.build/'build-revision',BUILD_REV),
-                       (d/'revision',BASE),(d/'tree',TREE),
-                       (d/'patch',read('git','hash-object',str(Path(__file__).with_name('decode-ablation.patch')))),
-                       (d/'slot',read('git','hash-object',str(d/'src/src/llama-moe-slot.cpp')))]:
+    d=args.build/args.arm
+    patch = 'official-decode.patch' if args.official else 'decode-ablation.patch'
+    measured = 'llama-moe-cache.cpp' if args.official else 'llama-moe-slot.cpp'
+    build_rev = (args.build/'build-revision').read_text().strip()
+    if not args.official:
+        check(build_rev==BUILD_REV, 'LES build revision')
+    for file,value in [(args.build/'build-exit','0'),
+                       (d/'revision',sp.REVS[args.arm]),(d/'tree',sp.TREES[args.arm]),
+                       (d/'patch',read('git','hash-object',str(Path(__file__).with_name(patch)))),
+                       (d/'slot',read('git','hash-object',str(d/'src/src'/measured)))]:
         check(file.read_text().strip()==value, 'build identity '+file.name)
     cfg=(d/'build/CMakeCache.txt').read_text().splitlines()
     for opt in ['CMAKE_BUILD_TYPE:STRING=Release','GGML_OPENMP_ENABLED:INTERNAL=ON','GGML_METAL:BOOL=ON',
@@ -94,7 +99,7 @@ def verify(args):
     binaries={name:bench.sha(d/'build/bin'/name) for name in ['llama-server','libllama-server-impl.dylib',
               'libllama.dylib','libggml-cpu.dylib','libggml-metal.dylib']}
     chosen=[index[i-1] for i in args.cases]
-    meta=dict(base=BASE,build_rev=BUILD_REV,slot=(d/'slot').read_text().strip(),binaries=binaries,
+    meta=dict(base=sp.REVS[args.arm],build_rev=build_rev,slot=(d/'slot').read_text().strip(),binaries=binaries,
               inputs=chosen,budget=args.entry,models=args.files,order=[list(r) for r in args.order],osl=sp.OSL,
               after_build=AFTER_BUILD,gap=GAP,cool=COOL,extra=sp.EXTRA,selection=sp.SELECTION)
     path=args.output/'metadata.json'
@@ -105,7 +110,7 @@ def verify(args):
     with (args.output/'invocations.jsonl').open('a') as stream:
         print(json.dumps(dict(argv=sys.argv,time=bench.now(),runner=read('git','-C',str(repo),'rev-parse','HEAD'))),
               file=stream)
-    sp.log('verified',BASE,args.entry,[s['id'] for s in chosen])
+    sp.log('verified',sp.REVS[args.arm],args.entry,[s['id'] for s in chosen])
     return [samples[s['id']] for s in chosen]
 
 
@@ -132,6 +137,39 @@ def summarize(r):
                 prefill_handoffs=c['prefill_handoffs'])
 
 
+def official_summary(folder, result):
+    # Each prompt here ends with a multi-token graph. Walk back from the last
+    # turn so startup and warmup cannot be included in the decode byte count.
+    log=(folder/'server.log').read_text(errors='replace')
+    rows=[counters(line) for line in log.splitlines() if 'bench-snapshot:' in line]
+    steps=hits=misses=demand=0
+    seconds=0.0
+    for turn in reversed(result['turns']):
+        t=turn['timings']
+        end=rows.pop()
+        before=rows[-1]
+        count=t['predicted_n']-1
+        check(end['tokens']==1 and end['count']==count and before['tokens']>1,'decode run length')
+        h=end['hits']-before['hits']
+        m=end['misses']-before['misses']
+        size=end['direct']-before['direct']
+        check(h+m==count*320 and size==end['upload']-before['upload'] and size>0,'decode coverage')
+        steps+=count
+        hits+=h
+        misses+=m
+        demand+=size
+        seconds+=t['predicted_ms']/1000
+        prompt=t['prompt_n']
+        while prompt>0:
+            row=rows.pop()
+            check(row['tokens']>1 and row['count']==1,'unexpected prompt graph')
+            prompt-=row['tokens']
+        check(prompt==0,'prompt token count')
+    return dict(mode='moe-cache',steps=steps,seconds=seconds,tg=steps/seconds,
+                requests=hits+misses,misses=misses,main_mib=demand/2**20,bg_mib=0,
+                peak=result['peak_mib'],rss=result['rss_mib'],ssd_mib=result['ssd_mib'])
+
+
 def run(args):
     selected=verify(args)
     if args.check_only:
@@ -139,11 +177,11 @@ def run(args):
     due=(args.build/'build-exit').stat().st_mtime+AFTER_BUILD
     initial=tiers.start(args)
     for (num,order),sample in zip(args.order,selected):
-        mark=args.output/f'triad-{num:02}.json'
+        mark=args.output/(('control-' if args.official else 'triad-')+f'{num:02}.json')
         if mark.exists():
             due=json.loads(mark.read_text())['due']
             continue
-        previous=list(args.output.glob(f'{num:02}.*.*/les'))
+        previous=list(args.output.glob(f'{num:02}.*.*/{args.arm}'))
         if previous:
             due=max(due,max(p.stat().st_mtime for p in previous)+GAP)
         first=1+max([int(p.parent.name.split('.')[1]) for p in previous]+[0])
@@ -155,12 +193,12 @@ def run(args):
                     folder=args.output/f'{num:02}.{attempt}.{mode}'
                     folder.mkdir()
                     args.decode_mode=mode
-                    result=sp.launch(args,folder/'les','les',sample,initial)
-                    row=summarize(result)
+                    result=sp.launch(args,folder/args.arm,args.arm,sample,initial)
+                    row=official_summary(folder/args.arm,result) if args.official else summarize(result)
                     if results:
                         check(signature(result)==sig,'response mismatch')
                         check(row['prefill_handoffs']==handoffs,'prefill path changed')
-                    else:
+                    elif not args.official:
                         sig=signature(result)
                         handoffs=row['prefill_handoffs']
                     results[mode]=row
@@ -169,7 +207,10 @@ def run(args):
                     sp.put(folder/'complete.json',dict(summary=row,due=due))
                     sp.log('RESULT',num,mode,json.dumps(row))
                 sp.put(mark,dict(num=num,id=sample.id,order=order,attempt=attempt,results=results,due=due))
-                sp.log('TRIAD PASS',num,'same outputs and prefill handoffs',order)
+                if args.official:
+                    sp.log('CONTROL PASS',num)
+                else:
+                    sp.log('TRIAD PASS',num,'same outputs and prefill handoffs',order)
                 break
             except bench.MemoryStop as exc:
                 sp.put(args.output/f'pressure-{num}-{attempt}.json',dict(time=bench.now(),error=str(exc)))
@@ -178,7 +219,7 @@ def run(args):
                     raise
                 due=time.time()+COOL
                 initial=tiers.start(args)
-    sp.log('FINISHED 3/3')
+    sp.log('FINISHED',len(selected),'cases')
 
 
 if __name__=='__main__':
@@ -186,20 +227,22 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser()
     parser.add_argument('build',type=Path)
     parser.add_argument('output',type=Path)
-    parser.add_argument('--cases',type=int,nargs=3,choices=range(1,34),default=[2,7,30],metavar='N',
-                        help='three distinct 1-based indices in the fixed 33-sample selection')
+    parser.add_argument('--cases',type=int,nargs='+',choices=range(1,34),default=[2,7,30],metavar='N',
+                        help='distinct 1-based indices in the fixed 33-sample selection')
+    parser.add_argument('--official',action='store_true',help='run upstream moe-cache only')
     parser.add_argument('--check-only',action='store_true')
     args=parser.parse_args()
-    if len(set(args.cases)) != 3:
-        parser.error('--cases requires three distinct samples')
-    args.order=list(zip(args.cases,('ABC','BCA','CAB')))
+    if len(set(args.cases)) != len(args.cases) or (not args.official and len(args.cases)!=3):
+        parser.error('choose distinct samples, exactly three for the LES pilot')
+    args.arm='official' if args.official else 'les'
+    args.order=[(n,'M') for n in args.cases] if args.official else list(zip(args.cases,('ABC','BCA','CAB')))
     args.harness=ROOT/'les-harness23-1229'
     args.support=args.harness/'Comni/bench/les-m5-direct'
     args.data=ROOT/'lesspeeddata.FVXvzaQT'
     args.device='M5'
     args.ablation_stats=ablation_stats
     os.environ.update(NO_PROXY='127.0.0.1,localhost',no_proxy='127.0.0.1,localhost')
-    sys.path[:0]=[str(args.support),str(args.build/'les/src/tools/server/bench/speed-bench')]
+    sys.path[:0]=[str(args.support),str(args.build/args.arm/'src/tools/server/bench/speed-bench')]
     import run as bench
     import tiers
     import speed_bench as client
@@ -209,7 +252,8 @@ if __name__=='__main__':
     args.packed=ROOT/'models'/bench.PACKED
     args.entry=tiers.plan(4096)
     sp.bench,sp.check,sp.client,sp.requests=bench,check,client,requests
-    sp.REVS={'les':BASE}
+    sp.REVS['les']=BASE
+    sp.TREES['les']=TREE
     with (args.build/'active.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         run(args)

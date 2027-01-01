@@ -1,0 +1,55 @@
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2424,2 +2424,5 @@
+     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
++    if (moe_cache) {
++        moe_cache->record_batch(ubatch.n_tokens);
++    }
+     if (status != GGML_STATUS_SUCCESS) {
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -61,3 +61,4 @@
+     ~llama_moe_cache();
++    void record_batch(size_t tokens);
+-
++
+     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1212,3 +1212,11 @@
+     int32_t n_expert_used;
++
++    struct batch_snapshot {
++        size_t tokens;
++        size_t count;
++        size_t direct;
++        stats small;
++    };
++    std::vector<batch_snapshot> snapshots;
+-
++
+     stats stats_small; // up to 8 tokens per ubatch
+@@ -3357,2 +3365,6 @@
+         };
++        for (const auto & b : snapshots) {
++            LLAMA_LOG_INFO("bench-snapshot: tokens=%zu count=%zu direct=%zu hits=%zu misses=%zu upload=%zu\n",
++                    b.tokens, b.count, b.direct, b.small.hits, b.small.misses, b.small.bytes);
++        }
+         log("ubatch <= 8", stats_small);
+@@ -3389,3 +3401,15 @@
+ llama_moe_cache::~llama_moe_cache() = default;
++
++void llama_moe_cache::record_batch(size_t tokens) {
++    auto & rows = pimpl->snapshots;
++    // Keep only the last cumulative counters of each single-token run.
++    if (tokens != 1 || rows.empty() || rows.back().tokens != 1) {
++        rows.push_back({tokens, 0, 0, {}});
++    }
++    auto & row = rows.back();
++    row.count++;
++    row.direct = pimpl->reader ? pimpl->reader->bytes : 0;
++    row.small = pimpl->stats_small;
++}
+-
++
+ bool llama_moe_cache::required(const llama_model & model) {
