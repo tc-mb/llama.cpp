@@ -1,0 +1,21 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -13,3 +13,4 @@
+ #include <cassert>
++#include <cstdlib>
+ #include <algorithm>
+ #include <limits>
+@@ -3103,3 +3104,11 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+-    if (ggml_metal_op_mul_mat_id_use_mm(op, props_dev->has_simdgroup_mm)) {
++    bool use_mm = ggml_metal_op_mul_mat_id_use_mm(op, props_dev->has_simdgroup_mm);
++    if (ne21 == 32) {
++        const bool normal = use_mm;
++        use_mm = normal && !std::getenv("LES_PROBE_MV32");
++        GGML_LOG_INFO("q36-probe slots=%d rows=%d normal=%s actual=%s type=%s\n",
++                int(ne02), int(ne21), normal ? "mm" : "mv", use_mm ? "mm" : "mv", ggml_type_name(op->src[0]->type));
++    }
++
++    if (use_mm) {
+         // extra buffers for intermediate id mapping
+         ggml_metal_buffer_id bid_tpe = bid_dst;
