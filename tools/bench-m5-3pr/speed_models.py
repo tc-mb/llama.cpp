@@ -33,9 +33,11 @@ def plan(name):
         return dict(tiers.plan(4096),bank=256,gpu=42,slots=2252)
     if name == 'qwen4':
         widths = [46 + (i+1)*11//40 - i*11//40 for i in range(40)]
-        mib = 2426*1.6875
-        check(sum(widths)+40*8+256==2426,'Qwen4 slots')
-        return dict(request=4096,bank=256,gpu=41,slots=2426,official=mib,les=mib,widths=widths)
+        # Upstream allocates one extra slot after the 2426 populated slots.
+        slots = 2426
+        mib = (slots+1)*1.6875
+        check(sum(widths)+40*8+256==slots+1,'Qwen4 slots')
+        return dict(request=4096,bank=256,gpu=41,slots=slots,official=mib,les=mib,widths=widths)
     check(name=='gemma4','unknown model')
     # Fused gate/up and the two down quantizations have independent shared banks.
     widths = [22 + (i+1)*4//30 - i*4//30 for i in range(30)]
