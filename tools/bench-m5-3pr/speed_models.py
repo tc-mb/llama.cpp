@@ -27,6 +27,13 @@ import speed_bench as client
 
 
 def plan(name):
+    if name == 'minicpm5':
+        # One dense layer, then 27 routed layers. The two down types have separate banks.
+        widths = [67 + (i+1)*13//27 - i*13//27 for i in range(27)]
+        q6 = {1, 2, 5, 8, 11, 14, 17, 20, 23, 24, 25, 26, 27}
+        resident = 160*(3*589824+860160)
+        resident += sum((w+8)*(2039808 if i in q6 else 1769472) for i,w in enumerate(widths,1))
+        return dict(request=4096,bank=160,gpu=29,slots=2258,official=4094.25,les=resident/2**20,widths=widths)
     # Match actual device slots, including all prefill banks and prefetch slots.
     if name == 'qwen36':
         # Same 40-layer expert geometry as V4.7. Normal decode skips the MTP block.
@@ -87,7 +94,11 @@ def verify(args):
     check(sp.digest(index)==sp.SELECTION and sum(x['turns'] for x in index)==53,'SPEED-Bench selection')
     order=[[s.category,s.id,list(sp.REVS)[::1 if i%2==0 else -1]] for i,s in
            enumerate(s for g in groups.values() for s in g)]
-    args.original,args.packed=paths(SOURCE,args.name)
+    cases = getattr(args,'cases',None)
+    if cases:
+        check(len(set(cases))==len(cases) and all(1<=n<=len(order) for n in cases),'case list')
+        order=[[*order[n-1][:2],list(sp.REVS)[::1 if i%2==0 else -1]] for i,n in enumerate(cases)]
+    args.original,args.packed=paths(getattr(args,'weights',SOURCE),args.name)
     shards=sorted(args.original.parent.glob('*.gguf')) if args.name=='qwen4' else [args.original]
     check(shards[0]==args.original and len(shards)==(3 if args.name=='qwen4' else 1),'shards')
     args.weights=shards+[args.packed]
@@ -100,6 +111,8 @@ def verify(args):
     metadata=dict(model=args.name,device=args.device,revs=sp.REVS,trees=sp.TREES,build=str(args.build),manifests=programs,
                   files=args.files,order=order,inputs=index,skipped=skips,client=sp.CLIENT,selection=sp.SELECTION,
                   sources=sp.SOURCES,settings=sp.EXTRA,osl=sp.OSL,budget=args.entry,limit_mib=args.peak_limit)
+    if cases:
+        metadata['cases']=cases
     path=args.output/'metadata.json'
     if path.exists():
         check(json.loads(path.read_text())==metadata,'resume mismatch')
@@ -107,7 +120,7 @@ def verify(args):
         sp.put(path,metadata)
     with (args.output/'invocations.jsonl').open('a') as f:
         print(json.dumps(dict(runner=read('git','-C',str(RUNNER),'rev-parse','HEAD'),time=bench.now(),argv=sys.argv)),file=f)
-    sp.log('verified',args.name,len(order),'pairs, 53 turns',args.entry)
+    sp.log('verified',args.name,len(order),'pairs',args.entry)
     return order,{s.id:s for group in groups.values() for s in group}
 
 
@@ -215,19 +228,24 @@ def run_read_pilot(args):
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('build',type=Path)
-    parser.add_argument('model',choices=['qwen36','gemma4','qwen4'])
+    parser.add_argument('model',choices=['qwen36','gemma4','qwen4','minicpm5'])
+    parser.add_argument('--weights',type=Path,default=SOURCE)
+    parser.add_argument('--cases',type=int,nargs='+')
+    parser.add_argument('--output',type=Path)
     parser.add_argument('--check-only',action='store_true')
     parser.add_argument('--read-pilot',type=Path,help='fresh result directory for the LES read cap comparison')
     parser.add_argument('--qwen4-peak-mib',type=int,choices=[8192,10240],default=8192)
     a=parser.parse_args()
     build=a.build.resolve()
-    output=(a.read_pilot.resolve() if a.read_pilot else build)/a.model
+    output=(a.output or a.read_pilot or build).resolve()/a.model
+    check(not a.cases or (a.output and not a.read_pilot),'subsets require a separate output directory')
     if a.read_pilot:
         check(a.model in ('qwen4','gemma4') and not output.exists(), 'expected fresh read pilot')
     output.mkdir(exist_ok=True)
     limit=a.qwen4_peak_mib if a.model=='qwen4' else 8192
     args=argparse.Namespace(device='M5',multi=True,harness=ROOT/'les-harness23-1229',build=build,output=output,
-                            name=a.model,entry=plan(a.model),peak_limit=limit,check_only=a.check_only,report=report)
+                            name=a.model,entry=plan(a.model),peak_limit=limit,check_only=a.check_only,report=report,
+                            cases=a.cases,weights=a.weights.resolve())
     os.environ.update(NO_PROXY='127.0.0.1,localhost',no_proxy='127.0.0.1,localhost')
     sp.REVS['les']=PRODUCT
     sp.TREES['les']=TREE
@@ -245,7 +263,7 @@ def main():
         sp.run(args,verify)
         if not a.check_only:
             report(args)
-            check(len(list(output.glob('*/complete.json')))==33,'missing pairs')
+            check(len(list(output.glob('*/complete.json')))==(len(a.cases) if a.cases else 33),'missing pairs')
 
 
 if __name__=='__main__':

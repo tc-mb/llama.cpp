@@ -388,7 +388,7 @@ def run(args, verify_run=verify):
                 put(folder/'complete.json',dict(sample=sid,order=arms,comparison=same,due=due))
                 if hasattr(args,'report'):
                     args.report(args)
-                log('COMPLETE',i+1,'/ 33',cat,'same outputs',sum(t['output'] for t in same),'/',len(same))
+                log('COMPLETE',i+1,'/',len(order),cat,'same outputs',sum(t['output'] for t in same),'/',len(same))
                 break
             except bench.MemoryStop as exc:
                 folder.mkdir(exist_ok=True)

@@ -10,6 +10,7 @@ from compare import ROOT, bench, check, read
 
 UPSTREAM = '2a9fb59e7bac6e5c4d24c21bd2919214801cc7c5'
 SOURCES = {
+    'minicpm5': ('MiniCPM5-15B-A2.5B-Q4_K_M.gguf', 9115883936),
     'gemma4': ('google_gemma-4-26B-A4B-it-Q4_K_M.gguf', 17035039872),
     'qwen36': ('Qwen_Qwen3.6-35B-A3B-Q4_K_M.gguf', 22285080192),
 }
@@ -76,13 +77,15 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('run', type=Path)
     p.add_argument('stage', choices=['pack','verify','pair'])
-    p.add_argument('model', choices=['v47','qwen4','qwen36','gemma4'])
+    p.add_argument('model', choices=['v47','qwen4',*SOURCES])
+    p.add_argument('--weights', type=Path)
     p.add_argument('case', type=Path)
     args = p.parse_args()
     run, name, case = args.run.resolve(), args.model, args.case.resolve()
-    check(run.parent == ROOT and case.parent == run and not any(case.iterdir()), 'output directory')
+    weights = args.weights.resolve() if args.weights else run
+    check(run.parent == weights.parent == ROOT and case.parent == weights and not any(case.iterdir()), 'output directory')
     check(read('sysctl','-n','machdep.cpu.brand_string') == 'Apple M5' and 'AC Power' in read('pmset','-g','batt'), 'machine')
-    original, packed = paths(run, name)
+    original, packed = paths(weights, name)
     revisions = {k: read('git','-C',str(run/k),'rev-parse','HEAD') for k in ['src','official']}
     check(revisions['official'] == UPSTREAM, 'official revision')
     initial = bench.stable()
